@@ -4,7 +4,7 @@
 
 Precompile the shaders of **Genshin Impact**, **Honkai: Star Rail** and **Zenless Zone Zero** into the NVIDIA driver's shader cache, so the games stop stuttering while they build shaders in the middle of play.
 
-<!-- Add a screenshot here: docs/screenshot.png -->
+<img width="949" height="571" alt="Screenshot 2026-12-15 031509" src="https://github.com/user-attachments/assets/862845f3-5dc2-4e16-a26e-eeae139c796a" />
 
 ## How it works
 
