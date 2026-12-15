@@ -1,0 +1,6 @@
+*.exe
+data/
+work/
+shader_files_*.txt
+tools/
+*.zip
