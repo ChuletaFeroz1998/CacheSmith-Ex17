@@ -1,0 +1,40 @@
+name: Test report
+description: Tell us how a game went with CacheSmith
+title: "[Report] Game name"
+labels: ["test report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing! **Never upload anything from the `data` folder or post AES keys here.**
+  - type: input
+    id: version
+    attributes:
+      label: CacheSmith version
+      placeholder: v1.01-experimental.1
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: Graphics card and driver version
+      placeholder: RTX 4070, 000.00
+    validations:
+      required: true
+  - type: input
+    id: game
+    attributes:
+      label: Game, its version and where you got it
+      placeholder: Silver Palace, version, its own launcher
+    validations:
+      required: true
+  - type: dropdown
+    id: api
+    attributes:
+      label: API selected on the card
+      options:
+        - DirectX 12
+        - DirectX 11
+        - DirectX 9 (DXVK)
+        - Vulkan
+    validations:
