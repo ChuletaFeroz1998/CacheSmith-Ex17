@@ -38,3 +38,43 @@ body:
         - DirectX 9 (DXVK)
         - Vulkan
     validations:
+          required: true
+  - type: dropdown
+    id: rays
+    attributes:
+      label: Was ray tracing on?
+      options:
+        - "Yes"
+        - "No"
+        - The game has none
+        - Not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: clean
+    attributes:
+      label: Did you delete the shader cache before compiling?
+      description: Some games also keep a cache of their own. See the release notes.
+      options:
+        - Yes, and the game's own cache too (or it has none)
+        - Yes, but only NVIDIA's
+        - "No"
+    validations:
+      required: true
+  - type: textarea
+    id: shots
+    attributes:
+      label: Screenshots
+      description: One after compiling and another after "Check after playing".
+    validations:
+      required: true
+  - type: textarea
+    id: stutter
+    attributes:
+      label: Did you notice stutter? Where?
+      description: If the game showed its own shader compilation screen, tell us how long it took.
+  - type: textarea
+    id: logs
+    attributes:
+      label: If something failed
+      description: "Attach plan.txt, rays.txt and result.txt, from Open plan folder in the ··· menu. Nothing from the data folder."
