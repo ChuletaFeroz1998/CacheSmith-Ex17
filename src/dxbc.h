@@ -42,6 +42,19 @@ inline Stage stage(const uint8_t* b, size_t size) {
     return type <= 5 ? (Stage)type : NONE;
 }
 
+// What a geometry shader of models 4 and 5 takes in: 1 point, 2 line, 3 triangle, 6 and 7 with their neighbours.
+inline uint32_t takenIn(const uint8_t* b, size_t size) {
+    uint32_t len = 0;
+    const uint8_t* c = chunk(b, size, "SHEX", &len);
+    if (!c) c = chunk(b, size, "SHDR", &len);
+    for (size_t i = 2; c && i < len / 4;) {
+        uint32_t w = u32(c + 4 * i), n = (w & 0x7ff) == 53 ? i + 1 < len / 4 ? u32(c + 4 * i + 4) : 0 : w >> 24 & 0x7f;
+        if ((w & 0x7ff) == 0x5d) return w >> 11 & 0x3f;
+        i += n ? n : 1;
+    }
+    return 3;
+}
+
 inline std::vector<Element> inputs(const uint8_t* b, size_t size) {
     std::vector<Element> out;
     uint32_t len = 0, stride = 24, lead = 0;
