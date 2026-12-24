@@ -1,4 +1,4 @@
-#define APP_TITLE L"CacheSmith v1.01 (experimental 1)"
+#define APP_TITLE L"CacheSmith v1.01 (experimental 2)"
 // CacheSmith: test build. Extracts the DirectX 11 shaders of HoYoverse games through
 // AnimeStudio.CLI (a separate program) and compiles them into the driver cache.
 #define WIN32_LEAN_AND_MEAN
@@ -18,6 +18,7 @@
 #include <vector>
 #include "unity_blob.h"
 #include "unity_files.h"
+#include "d3ds.h"
 #include "worker.h"
 #include "unreal_plan.h"
 #include "red_rays.h"
@@ -129,7 +130,7 @@ static unsigned long long cacheSize() {
     GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
     GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH);
     return folderSize(wstring(local) + L"\\NVIDIA\\DXCache") + folderSize(wstring(local) + L"\\NVIDIA\\GLCache") +  // GLCache: Vulkan
-           folderSize(wstring(profile) + L"\\AppData\\LocalLow\\NVIDIA\\PerDriverVersion\\DXCache");
+           folderSize(wstring(profile) + L"\\AppData\\LocalLow\\NVIDIA\\PerDriverVersion\\DXCache") + folderSize(d3ds::root());  // the last one: from driver 621.01 on
 }
 
 // ---------------------------------------------------------------- state
@@ -684,6 +685,14 @@ static std::string driverVersion() {
     return "unknown";
 }
 
+// 621.01 is 62101. 0 if it could not be told.
+static unsigned nvidiaNumber() {
+    const std::string v = driverVersion();
+    if (v == "unknown") return 0;
+    const uint64_t q = strtoull(v.c_str(), nullptr, 10);
+    return (unsigned)((q >> 16 & 0xffff) % 10 * 10000 + (q & 0xffff));
+}
+
 // Every API has its own result.
 static wstring statePath(const Game& m) { return dataDir() + L"\\state" + suffix(m) + (m.mode == 1 ? L"_performance.txt" : m.api == 11 ? L"_dx11.txt" : plainUnity(m) && m.api == 12 ? L"_dx12.txt" : L".txt"); }
 static wstring modePath(const Game& m) { return dataDir() + L"\\mode" + suffix(m) + L".txt"; }
@@ -693,6 +702,7 @@ static wstring olderPath(const Game& m) { return dataDir() + L"\\older" + suffix
 static wstring noSearchPath(const Game& m) { return dataDir() + L"\\nosearch_" + m.id + L".txt"; }  // it exists = do not look for shaders inside every file (Fortnite)
 static wstring listOnlyPath(const Game& m) { return dataDir() + L"\\listonly" + suffix(m) + L".txt"; }  // it exists = only the game's own list
 static wstring noRaysPath(const Game& m) { return dataDir() + L"\\norays" + suffix(m) + L".txt"; }  // it exists = leave ray tracing out
+static wstring raysCountPath(const Game& m) { return dataDir() + L"\\rayscount_" + m.id + L".txt"; }  // ray tracing shaders in the cache after the last compile
 static wstring apiPath(const Game& m) { return dataDir() + L"\\api" + suffix(m) + L".txt"; }
 
 static wstring packagesPath(const Game& m) { return dataDir() + L"\\packages" + suffix(m) + L".txt"; }
@@ -740,8 +750,12 @@ static void loadResult(Game& m) {
 // -1: not looked at, or not a kind of game whose cache can be read this way (DXVK, Vulkan).
 static long long cacheBytes[64];
 static bool dxUnsure = false;  // some file of the driver could not be opened (in use, for example), and it may be the game's
-static std::vector<wstring> dxCacheFiles(const Game& m);
+static std::vector<wstring> dxCacheFiles(const Game& m, bool deep = false);  // `deep`: also under other ways of writing its path
 static bool readsDxCache(const Game& m);
+struct WindowsCache;
+static wstring windowsPath(const Game& m);
+static wstring lentPath(const Game& m);
+static bool windowsGone(const Game& m);
 static void refreshCaches() {
     for (long long& x : cacheBytes) x = -1;  // also for the games added later, until the next refresh
     for (int i = 0; i < GAMES; i++) {
@@ -750,6 +764,8 @@ static void refreshCaches() {
         long long n = 0;
         for (auto& x : dxCacheFiles(games[i])) { std::error_code e; auto z = std::filesystem::file_size(x, e); if (!e) n += (long long)z; }
         cacheBytes[i] = !n && dxUnsure ? -1 : n;
+        // From 621.01 on: without its part of Windows' cache the game compiles again, whatever is left in NVIDIA's.
+        if (exists(windowsPath(games[i])) && !exists(lentPath(games[i])) && windowsGone(games[i])) cacheBytes[i] = 0;
     }
 }
 // Whether each game is still the one that was compiled. On start, when the person comes back to the window, with the Refresh
@@ -822,6 +838,55 @@ static void makeHostFolder(const wstring& work) {
                 game.name == helper.name ? "SAME PROFILE" : "DIFFERENT PROFILES", game.text.c_str(), helper.text.c_str());
         fclose(f);
     }
+}
+
+// ---- the shader cache of Windows, which NVIDIA's driver uses for DirectX 12 from 621.01 on (see d3ds.h)
+static wstring gameExe(const Game& m) { return m.paks && !m.engine && m.host ? hostFolder(m) + L"\\" + m.host : m.dir + L"\\" + m.exe; }
+static wstring lentPath(const Game& m) { return dataDir() + L"\\lent_" + m.id + L".txt"; }  // while it is lent: the helper's path and the game's
+static wstring windowsPath(const Game& m) { return dataDir() + L"\\d3ds_" + m.id + L".txt"; }  // the game's path, when it was given back and the last entry
+struct WindowsCache { wstring exe, file; double when = 0; long long last = 0; };
+static WindowsCache windowsCache(const Game& m) {
+    WindowsCache w;
+    const std::string t = readText(windowsPath(m));
+    const size_t line = t.find('\n');
+    if (line == std::string::npos || sscanf(t.c_str() + line, "%lf %lld", &w.when, &w.last) != 2) return w;
+    w.exe = wide(t.substr(0, line));
+    const auto files = d3ds::files(d3ds::folder(w.exe));
+    if (!files.empty()) w.file = files[0];
+    return w;
+}
+static bool windowsGone(const Game& m) { return windowsCache(m).file.empty(); }
+// Gives the game its database back, with what was compiled. Also on start, if this app was closed in the middle.
+static bool giveBack(const Game& m) {
+    const std::string t = readText(lentPath(m));
+    const size_t line = t.find('\n');
+    if (line == std::string::npos) return true;
+    const wstring helper = wide(t.substr(0, line)), game = wide(t.substr(line + 1, t.find('\n', line + 1) - line - 1));
+    const bool any = !d3ds::files(d3ds::folder(helper)).empty();
+    std::string log;
+    // The time of last use stays: Windows does not renew it when a game reads an entry (tried with 2 and 10 days), and it is
+    // what decides which ones go first if there is no room.
+    const bool ok = d3ds::move(helper, game, 0, log);
+    if (FILE* f = _wfopen((exeDir() + L"\\work\\" + m.id + L"\\windows_cache.txt").c_str(), L"ab")) { fprintf(f, "Given back\n%s\n", log.c_str()); fclose(f); }
+    if (!ok) return false;
+    DeleteFileW(lentPath(m).c_str());
+    const auto files = d3ds::files(d3ds::folder(game));
+    if (any && !files.empty()) if (FILE* f = _wfopen(windowsPath(m).c_str(), L"wb")) { fprintf(f, "%s\n%.3f %lld\n", utf8(game).c_str(), d3ds::now(), d3ds::last(files[0])); fclose(f); }
+    return true;
+}
+static bool lend(const Game& m, const wstring& helper) {
+    if (!giveBack(m)) return false;
+    const wstring exe = gameExe(m);
+    const std::vector<wstring> names = d3ds::names(exe);
+    std::string log;
+    bool ok = true;
+    for (const wstring& n : names) ok = d3ds::move(n, helper, 0, log) && ok;
+    if (FILE* f = _wfopen(lentPath(m).c_str(), L"wb")) { fprintf(f, "%s\n%s\n", utf8(helper).c_str(), utf8(names.empty() ? d3ds::onDisk(exe) : names[0]).c_str()); worker::closeSafely(f); }
+    if (FILE* f = _wfopen((exeDir() + L"\\work\\" + m.id + L"\\windows_cache.txt").c_str(), L"wb")) {
+        fprintf(f, "Driver %u\nThe game: %s\nThe helper: %s\nLent\n%s\n", nvidiaNumber(), utf8(names.empty() ? d3ds::onDisk(exe) : names[0]).c_str(), utf8(helper).c_str(), log.empty() ? "nothing: the game has none yet\n" : log.c_str());
+        fclose(f);
+    }
+    return ok;
 }
 
 static wstring recordingPath(const Game& m);
@@ -1269,7 +1334,7 @@ static void compileUnreal(const wstring& work) {
     unrealrays::Match testedMatch;
     const bool raysTested = rulesOf(*cur) == 0 || savedRays(*cur, testedSpec, testedMatch);  // Unreal 5: only the games it is known to match in
     const bool unrealRays = !isRed(*cur) && raysTested && exists(work + L"\\rays.bin") && !exists(noRaysPath(*cur));
-    if (!isRed(*cur) && !unrealRays) DeleteFileW((work + L"\\rays_cache.txt").c_str());
+    if (!isRed(*cur) && !unrealRays) DeleteFileW((raysCountPath(*cur)).c_str());
     wstring raysHow = wide(savedMatch(*cur).text());
     if (unrealRays) {
         worker12::Spec s;
@@ -1282,7 +1347,7 @@ static void compileUnreal(const wstring& work) {
         DeleteFileW((work + L"\\rays.txt").c_str());
         // Those that are already there are the game's, if nothing was compiled here before: when creating one of ours renews
         // the time of one of them, both are the same. They are also kept, for `learnRays`.
-        const bool firstTime = readText(work + L"\\rays_cache.txt").empty() && !exists(raysOursPath(*cur));
+        const bool firstTime = readText(raysCountPath(*cur)).empty() && !exists(raysOursPath(*cur));
         std::map<worker12::CacheKey, uint32_t> earlier;
         const std::string program = unreal::lower(std::filesystem::path(host).filename().string());
         if (unrealRays) for (auto& e : worker12::cacheEntries(program)) if (e.type == 0x21) earlier[e.key] = e.when;
@@ -1292,7 +1357,7 @@ static void compileUnreal(const wstring& work) {
             for (auto& e : earlier) { fwrite(&e.first.first, 8, 1, f); fwrite(&e.first.second, 8, 1, f); }
             fclose(f);
         }
-        DeleteFileW((work + L"\\rays_cache.txt").c_str());
+        DeleteFileW((raysCountPath(*cur)).c_str());
         // No list yet, but the game was played after the last compile: what has a later time was asked for by the game.
         if (unrealRays && !firstTime && !exists(raysAskedPath(*cur))) {
             const uint64_t last = compiledAt();
@@ -1335,7 +1400,7 @@ static void compileUnreal(const wstring& work) {
             fprintf(c, "\nThe game had left: %zu. Of those, made again by this compile: %u\n", game.size(), again);
             fclose(c);
         }
-        if (FILE* c = _wfopen((work + L"\\rays_cache.txt").c_str(), L"wb")) { fprintf(c, "%u\n", kept); fclose(c); }
+        if (FILE* c = _wfopen((raysCountPath(*cur)).c_str(), L"wb")) { fprintf(c, "%u\n", kept); fclose(c); }
         if (!finished) remark = L"Compiled, except ray tracing: see rays.txt";
         else if (bad) remark = L"Compiled, except " + std::to_wstring(bad) + L" of " + std::to_wstring(total) + (unrealRays ? L" ray tracing shaders" : L" ray tracing pipelines");
         else if (total) remark = L"Compiled, with " + std::to_wstring(total) + (unrealRays ? L" ray tracing shaders" : L" ray tracing pipelines");
@@ -1877,7 +1942,7 @@ static void afterPlaying(const wstring& work) {
         asked.clear();
     }
     // Ray tracing has its own type, 0x21; using one renews its time, so how many there were tells which are the game's.
-    unsigned rays = 0, raysAsked = 0, raysBefore = cur->api == 11 ? 0 : (unsigned)atoi(readText(work + L"\\rays_cache.txt").c_str());
+    unsigned rays = 0, raysAsked = 0, raysBefore = cur->api == 11 ? 0 : (unsigned)atoi(readText(raysCountPath(*cur)).c_str());
     for (size_t i = 0; i + 48 <= d.size(); i += 48) {
         uint32_t type, when;
         memcpy(&type, &d[i + 16], 4);
@@ -1892,9 +1957,32 @@ static void afterPlaying(const wstring& work) {
     unsigned early = 0;  // the same key as ours or not: compiling something that is already there leaves nothing new
     if (lasted) for (const Key& k : asked) { auto c = code41.find(k); early += c != code41.end() && c->second < began; }
     for (const Key& k : asked) { auto c = code41.find(k); used += c != code41.end() && c->second <= done; }
+    // From driver 621.01 on, what DirectX 12 compiles is told by Windows' cache.
+    std::string windowsSays;
+    bool atLeast = false;  // `used` is only what shows: Windows does not say what was read
+    const WindowsCache wc = windowsCache(*cur);
+    if (cur->api != 11 && !wc.file.empty() && nvidiaNumber() >= 62101) {
+        std::string error;
+        const auto kinds = d3ds::count(wc.file, wc.last, wc.when + 1, error);
+        windowsSays = "\nWindows' shader cache (D3DSCache), by kind: there before playing, used later, added\n";
+        for (auto& k : kinds) windowsSays += "  " + k.first + "  " + std::to_string(k.second.ours) + "  " + std::to_string(k.second.used) + "  " + std::to_string(k.second.added) + "\n";
+        if (!error.empty()) windowsSays += "  " + error + "\n";
+        for (auto& x : d3ds::names(gameExe(*cur))) windowsSays += "  for " + utf8(x) + "\n";
+        windowsSays += "NVIDIA's own: " + std::to_string(ours) + ", " + std::to_string(used) + ", " + std::to_string(added) + "\n";
+        // What the game compiles leaves its final code in NVIDIA's files, as before. The rest of what it adds here are the versions
+        // the driver improves in the background of the shaders the game is using (before, types 0x12, 0x82 and 0x102 there).
+        auto code = kinds.find("10000000");
+        if (code != kinds.end()) {
+            improved = (unsigned)std::max(0ll, code->second.added - (long long)added);
+            ours = (unsigned)code->second.ours;
+            used = std::max({used, (unsigned)code->second.used, improved});
+            atLeast = !code->second.used;
+        }
+    }
     if (FILE* f = _wfopen((work + L"\\played.txt").c_str(), L"wb")) {
         fprintf(f, "DirectX %d\nCompiled before playing: %u\n  of those, seen in use by the game: %u\nCompiled by the game itself: %u\nImproved by the driver in the background: %u\n", cur->api == 11 || (!cur->paks && cur->api != 12) ? 11 : 12, ours, used, added, improved);
-        if (!code41.empty()) fprintf(f, "Of those compiled by the game:\n  with the same code as one of ours, asked for in another way: %u\n  not compiled by this app in any way: %u\n", same, added - same);
+        fputs(windowsSays.c_str(), f);
+        if (!code41.empty() && windowsSays.empty()) fprintf(f, "Of those compiled by the game:\n  with the same code as one of ours, asked for in another way: %u\n  not compiled by this app in any way: %u\n", same, added - same);
         if (early) fprintf(f, "Already in the cache before this compile began: %u of those in use\n", early);
         if (raysBefore || raysAdded) fprintf(f, "Ray tracing: %u compiled before playing, %u of them used by the game; %u compiled by the game\n", raysBefore, raysUsed, raysAdded);
         fclose(f);
@@ -1905,7 +1993,7 @@ static void afterPlaying(const wstring& work) {
                         : !used && !added && elsewhere >= 20 && cur->api != 11 ? wstring(L"The game was played in DirectX 11: compile that mode, or start the game in 12")
                         : !used && !added ? wstring(L"The game has not added anything yet: play for a few minutes")
                         : early >= 100 && early > used / 10 ? L"The game used " + std::to_wstring(used - early) + L" of ours, " + std::to_wstring(early) + L" that were there before, and compiled " + std::to_wstring(added) + L" itself"
-                        : L"The game used " + std::to_wstring(used) + L" of ours and compiled " + std::to_wstring(added) + L" itself" + (raysBefore ? L". Ray tracing: " + std::to_wstring(raysUsed) + L" and " + std::to_wstring(raysAdded) : raysAdded ? L". Ray tracing: 0 and " + std::to_wstring(raysAdded) : wstring());
+                        : (atLeast ? L"The game used at least " : L"The game used ") + std::to_wstring(used) + L" of ours and compiled " + std::to_wstring(added) + L" itself" + (raysBefore ? L". Ray tracing: " + std::to_wstring(raysUsed) + L" and " + std::to_wstring(raysAdded) : raysAdded ? L". Ray tracing: 0 and " + std::to_wstring(raysAdded) : wstring());
     });
     // Many with the same code: the game describes its pipelines in another way, which `learn` may find.
     offerLearn = cur->paks && !isRed(*cur) && cur->api != 11 && !exists(matchPath(*cur)) && ((same >= 100 && same > (used + added) / 10) || (added >= 1000 && used < added / 10)) ? std::max(same, added) : 0;
@@ -2497,7 +2585,7 @@ static wstring combosPath(const Game& m) { return dataDir() + L"\\combos" + suff
 static wstring markPath(const Game& m) { return dataDir() + L"\\mark" + suffix(m) + L".txt"; }
 static bool readsDxCache(const Game& m) { return !isDx9(m) && !isKeen(m); }
 // DirectX 11 and 12: the driver's .nvph files of this program. Each one has the name of the exe that made it at byte 17.
-static std::vector<wstring> dxCacheFiles(const Game& m) {
+static std::vector<wstring> dxCacheFiles(const Game& m, bool deep) {
     dxUnsure = false;
     std::string name = utf8(plainUnity(m) || !m.host ? m.exe : m.host);
     for (char& c : name) c = (char)tolower((unsigned char)c);
@@ -2512,24 +2600,30 @@ static std::vector<wstring> dxCacheFiles(const Game& m) {
         fclose(f);
         if (read && !memcmp(head, "nvph", 4) && name.size() < 290 && !memcmp(head + 17, name.c_str(), name.size() + 1)) out.push_back(i->path().wstring());
     }
+    std::set<wstring> dirs = {d3ds::folder(gameExe(m))};
+    const wstring known = windowsCache(m).exe;
+    if (!known.empty()) dirs.insert(d3ds::folder(known));
+    if (deep) { for (auto& x : d3ds::names(gameExe(m))) dirs.insert(d3ds::folder(x)); dirs.insert(d3ds::folder(d3ds::onDisk(gameExe(m)))); }
+    for (auto& d : dirs) for (std::filesystem::directory_iterator i(d, ec), end; !ec && i != end; i.increment(ec)) if (i->is_regular_file(ec)) out.push_back(i->path().wstring());
     return out;
 }
 static void clearCache(HWND owner, Game& m) {
     auto say = [&](const wstring& t, UINT icon) { MessageBoxW(owner, t.c_str(), L"CacheSmith", icon); };
     if (gameRunning(m)) { say(L"Close " + wstring(m.name) + L" first.", MB_ICONWARNING); return; }
     if (!isDx9(m)) {
-        const std::vector<wstring> files = dxCacheFiles(m);
+        const std::vector<wstring> files = dxCacheFiles(m, true);
         unsigned long long bytes = 0;
         for (auto& x : files) { std::error_code e; auto n = std::filesystem::file_size(x, e); if (!e) bytes += n; }
         if (files.empty()) { say(L"There is no shader cache of this game to delete.", MB_ICONINFORMATION); return; }
         wchar_t size[40];
         swprintf(size, 40, L"%.1f MB", bytes / 1048576.0);
         if (MessageBoxW(owner, (L"Delete the compiled shaders of " + wstring(m.name) + L"? " + std::to_wstring(files.size()) + L" files, " + size + L", in\n" +
-                                localData() + L"\\NVIDIA\\DXCache (only this game's)\n\nThe game and its saves stay as they are. Compile again before playing, or the game will have to "
+                                localData() + L"\\NVIDIA\\DXCache" + (std::any_of(files.begin(), files.end(), [](auto& x) { return x.find(L"\\D3DSCache\\") != wstring::npos; }) ? L" and D3DSCache" : L"") + L" (only this game's)\n\nThe game and its saves stay as they are. Compile again before playing, or the game will have to "
                                 L"do it while you play.").c_str(), L"CacheSmith", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
         size_t left = 0;
         for (auto& x : files) left += !DeleteFileW(x.c_str());
         DeleteFileW(statePath(m).c_str());
+        DeleteFileW(windowsPath(m).c_str());
         loadResult(m);
         refreshCaches();
         if (left) say(std::to_wstring(left) + L" of " + std::to_wstring(files.size()) + L" files could not be deleted: something is using them. Close the game and try again.", MB_ICONWARNING);
@@ -3061,7 +3155,10 @@ static DWORD WINAPI job(void*) {
     work += L"\\" + wstring(cur->id);  // each game has its own folder
     CreateDirectoryW(work.c_str(), nullptr);
     wstring pack = work + L"\\shaders.bin";
+    const bool windows = task != PLAYED && readsDxCache(*cur) && !isRiot(*cur) && nvidiaNumber() >= 62101;
+    SetEnvironmentVariableW(L"SHADERWARM_WINDOWS_CACHE", windows ? L"1" : nullptr);  // for the helper
     if (gameRunning(*cur)) fail(L"Close " + wstring(cur->name) + L" first");
+    else if (windows && !lend(*cur, hostPath(work))) { giveBack(*cur); fail(L"Something is using the game's cache in D3DSCache: see windows_cache.txt"); }
     else if (cur->paks) {
         unrealJob(work);
         if (cur->host) removeTree(work + L"\\run");
@@ -3113,6 +3210,7 @@ static DWORD WINAPI job(void*) {
     DeleteFileW((work + L"\\" + cur->exe).c_str());
     removeTree(work + L"\\raw");
     removeTree(work + L"\\scan");
+    if (windows && !giveBack(*cur)) update([&] { cur->st.message = L"Compiled, but it could not be handed to the game: restart this app. See windows_cache.txt"; });
     if (cancel) loadResult(*cur);
     update([&] { if (cur->st.phase == FAILED_) cur->st.elapsed = GetTickCount() - cur->st.started; });
     unsigned offer = offerLearn;
@@ -4950,6 +5048,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         for (int i = 4; i < argc; i++) packs.push_back(argv[i]);
         return worker::replay(packs, argv[2], _wtoi(argv[3]));
     }
+    if (argc >= 3 && (!wcscmp(argv[1], L"--warm") || !wcscmp(argv[1], L"--warm12") || !wcscmp(argv[1], L"--rays12") || !wcscmp(argv[1], L"--unrealrays12")) && GetEnvironmentVariableW(L"SHADERWARM_WINDOWS_CACHE", nullptr, 0)) d3ds::doNotWait();
     if (argc >= 4 && !wcscmp(argv[1], L"--warm")) {
         SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
         return worker::run(argv[2], (unsigned)_wtoi(argv[3]), argc > 4, argc > 4 && !wcscmp(argv[4], L"unity") ? 1 : argc > 4 && !wcscmp(argv[4], L"all") ? 2 : argc > 4 && !wcsncmp(argv[4], L"level=", 6) ? (int)wcstoul(argv[4] + 6, nullptr, 16) : 0);
@@ -5070,6 +5169,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         if (auto set = (Set)GetProcAddress(dwm, "DwmSetWindowAttribute"))
             if (FAILED(set(window, 20, &dark, sizeof dark))) set(window, 19, &dark, sizeof dark);  // DWMWA_USE_IMMERSIVE_DARK_MODE (19 before 20H1)
     }
+    for (Game& m : AllGames()) if (exists(lentPath(m)) && !gameRunning(m)) giveBack(m);  // this app was closed while compiling
     refreshCaches();
     layout(window, 0);
     ShowWindow(window, SW_SHOW);

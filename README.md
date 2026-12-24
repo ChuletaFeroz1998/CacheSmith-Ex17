@@ -14,6 +14,8 @@ NVIDIA's DirectX 11 driver compiles each shader the first time a game uses it an
 2. It unpacks the DirectX 11 programs (each game stores them in a different format) and checks each one is intact.
 3. It compiles them one by one through Direct3D 11, under the game's own executable name (the driver's cache is keyed by it).
 
+From driver 621.01 on, NVIDIA keeps DirectX 12 shaders in Windows' own shader cache (`%LOCALAPPDATA%\D3DSCache`), where each program is known by its full path. CacheSmith borrows the game's database while it compiles and gives it back when it finishes. If CacheSmith is closed in the middle, it does so the next time it starts.
+
 The game itself is only **read**. CacheSmith does not modify game files, inject into the game or touch its memory. The one exception is DirectX 9 games, which need DXVK's file in their folder (see below).
 
 ### Other Unity games (new in 1.01)
@@ -97,6 +99,7 @@ Tested on an NVIDIA GPU (RTX 5060 Ti):
 | Wuthering Waves (DX12, ray tracing) | — | 24 min | 16,248 / 78 |
 | Silver Palace (DX12, ray tracing) | 96,012 | 9 min 49 s | 20,318 / 16; ray tracing: 1,598 / 0 |
 | Black Myth: Wukong (DX12, ray tracing) | 187,509 | 17 min 55 s | 44,222 / 16; ray tracing: 557 / 0 |
+| Ghostrunner (DX12, ray tracing) | 38,622 | 2 min 7 s | 821 / 11; ray tracing: 313 / 0 |
 | Fortnite (Normal mode, LEGO and Battle Royale) | 170,127 | 15 min 6 s | 13,692 / 417 |
 | Beast of Reincarnation | 142,236 | 21 min 37 s | 15,456 / 40 |
 | The Outlast Trials (DX11) | 29,831 | 42 s | — / ~23 |
