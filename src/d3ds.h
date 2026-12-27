@@ -8,10 +8,12 @@
 // Uses Windows' own copy of SQLite, winsqlite3.dll.
 #pragma once
 #include <windows.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -112,15 +114,25 @@ inline wstring root() {
     GetEnvironmentVariableW(L"LOCALAPPDATA", v, MAX_PATH);
     return wstring(v) + L"\\D3DSCache";
 }
-inline wstring folder(const wstring& exe) {
+// `padded`: with 16 digits. Windows leaves out the zeros at the beginning; until v171 this app did not.
+inline wstring folder(const wstring& exe, bool padded = false) {
     uint64_t h = 0x12345678abcdef0ull;
     for (wchar_t c : exe) for (int k = 0; k < 2; k++) {
         h ^= (c >> 8 * k) & 0xff;
         for (int i = 0; i < 8; i++) h = h >> 1 ^ (h & 1 ? 0x92c64265d32139a4ull : 0);
     }
     wchar_t t[24];
-    swprintf(t, 24, L"\\%08x%08x", (unsigned)(h >> 32), (unsigned)h);
-    return root() + t;
+    swprintf(t, 24, L"%08x%08x", (unsigned)(h >> 32), (unsigned)h);
+    wstring s = t;
+    if (!padded) s.erase(0, std::min(s.find_first_not_of(L'0'), s.size() - 1));
+    return root() + L"\\" + s;
+}
+// What versions up to v171 left in the folder that Windows does not look at goes to the right one.
+inline void repair(const wstring& exe) {
+    const wstring wrong = folder(exe, true), right = folder(exe);
+    std::error_code ec;
+    if (exe.empty() || wrong == right || !fs::exists(wrong, ec)) return;
+    if (!fs::exists(right, ec)) fs::rename(wrong, right, ec); else fs::remove_all(wrong, ec);
 }
 // The driver's databases of a folder. `both`: also DirectX's own (F4EB2D6C-...), where it keeps the older shaders (DXBC) once
 // they are converted to DXIL, which also takes time while playing.
@@ -232,6 +244,80 @@ inline bool move(const wstring& from, const wstring& to, double age, std::string
         if (from.find(L"\\work\\") != wstring::npos && fs::exists(dir, ec)) fs::remove_all(dir, ec);
     }
     return all;
+}
+
+// What was added after the entry `last`, without counting what only repeats a description that is there: those are the versions
+// that the driver improves in the background. At most this many were compiled by the game.
+inline long long fresh(const wstring& file, long long last) {
+    Db d(file, false);
+    std::set<std::string> there;
+    long long n = 0;
+    d.run("select k.keyid,length(b.value)||hex(substr(b.value,1,96)) from keys k join vals v on v.keyid=k.keyid and v.type=1 join vals b on b.keyid=k.keyid and b.type=0 where substr(v.value,1,4)=x'00010000' order by k.keyid", nullptr, nullptr, [&](void* s) {
+        auto* t = sql().columnText(s, 1);
+        if (t && there.insert((const char*)t).second) n += sql().columnInt(s, 0) > last;
+    });
+    return n;
+}
+// The card's code added after the entry `last`: as compiled when the game asked for it, and as improved by the driver later. Byte
+// 9 of its card is 0xE0 or more in the improved ones (15,776 of 15,776 in Path of Exile 2, driver 621.47).
+inline std::pair<long long, long long> levels(const wstring& file, long long last) {
+    Db d(file, false);
+    std::pair<long long, long long> n;
+    char q[400];
+    snprintf(q, sizeof q, "select sum(hex(substr(v.value,10,1))<'E0'),sum(hex(substr(v.value,10,1))>='E0') from keys k join vals v on v.keyid=k.keyid and v.type=1 where k.keyid>%lld and substr(v.value,1,4)=x'10000000'", last);
+    d.run(q, nullptr, nullptr, [&](void* s) { n = {sql().columnInt(s, 0), sql().columnInt(s, 1)}; });
+    return n;
+}
+// To study what was missing: every entry after `last`, a line each: number, key, card and, but for the card's code, the content.
+inline void write(const wstring& file, long long last, const wstring& out) {
+    Db d(file, false);
+    FILE* f = _wfopen(out.c_str(), L"wb");
+    if (!f) return;
+    char q[500];
+    snprintf(q, sizeof q, "select k.keyid||' '||hex(k.key)||' '||hex(v.value)||' '||case when substr(v.value,1,4)=x'10000000' then '-' else hex(b.value) end from keys k join vals v on v.keyid=k.keyid and v.type=1 left join vals b on b.keyid=k.keyid and b.type=0 where k.keyid>%lld order by k.keyid limit 60000", last);
+    d.run(q, nullptr, nullptr, [&](void* s) { if (auto* t = sql().columnText(s, 0)) fprintf(f, "%s\n", (const char*)t); });
+    if (!d.error.empty()) fprintf(f, "error %s\n", d.error.c_str());
+    fclose(f);
+}
+// The keys of the card's code, 16 bytes each. How many.
+inline long long codes(const wstring& file, const wstring& out) {
+    Db d(file, false);
+    FILE* f = _wfopen(out.c_str(), L"wb");
+    if (!f) return 0;
+    long long n = 0;
+    d.run("select hex(k.key) from keys k join vals v on v.keyid=k.keyid and v.type=1 where substr(v.value,1,4)=x'10000000' order by k.keyid", nullptr, nullptr, [&](void* s) {
+        auto* t = (const char*)sql().columnText(s, 0);
+        if (!t || strlen(t) != 32) return;
+        uint8_t k[16];
+        auto hex = [](char c) { return c <= '9' ? c - '0' : c - 'A' + 10; };
+        for (int i = 0; i < 16; i++) k[i] = (uint8_t)(hex(t[2 * i]) << 4 | hex(t[2 * i + 1]));
+        n += fwrite(k, 16, 1, f) == 1;
+    });
+    fclose(f);
+    return n;
+}
+// To study: number, key and the driver's mark of each code, in the order they were made. How many.
+inline long long marks(const wstring& file, const wstring& out) {
+    Db d(file, false);
+    FILE* f = _wfopen(out.c_str(), L"wb");
+    if (!f) return 0;
+    long long n = 0;
+    d.run("select k.keyid||' '||hex(k.key)||' '||hex(substr(v.value,10,1)) from keys k join vals v on v.keyid=k.keyid and v.type=1 where substr(v.value,1,4)=x'10000000' order by k.keyid", nullptr, nullptr, [&](void* s) { if (auto* t = sql().columnText(s, 0)) n += fprintf(f, "%s\n", (const char*)t) > 0; });
+    fclose(f);
+    return n;
+}
+// Writes down the keys of the card's code and of the shaders: u32 kind, 16 bytes. How many.
+inline long long keep(const wstring& file, const wstring& out) {
+    Db d(file, false);
+    FILE* f = _wfopen(out.c_str(), L"wb");
+    if (!f) return 0;
+    long long n = 0;
+    d.run("select hex(substr(v.value,1,4)),hex(k.key) from keys k join vals v on v.keyid=k.keyid and v.type=1", nullptr, nullptr, [&](void* s) {
+        auto *a = sql().columnText(s, 0), *b = sql().columnText(s, 1);
+        if (a && b && strlen((const char*)a) == 8 && strlen((const char*)b) == 32) { fprintf(f, "%s %s\n", (const char*)a, (const char*)b); n += !memcmp(a, "10000000", 8); }
+    });
+    fclose(f);
+    return n;
 }
 
 // By kind (see the first four bytes of type 1: 0x10 the card's code, 0x80 the shader as it came, 0x100 its description).

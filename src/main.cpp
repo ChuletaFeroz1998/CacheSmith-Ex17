@@ -1,4 +1,4 @@
-#define APP_TITLE L"CacheSmith v1.01 (experimental 2)"
+#define APP_TITLE L"CacheSmith v1.01 (experimental 3)"
 // CacheSmith: test build. Extracts the DirectX 11 shaders of HoYoverse games through
 // AnimeStudio.CLI (a separate program) and compiles them into the driver cache.
 #define WIN32_LEAN_AND_MEAN
@@ -22,9 +22,13 @@
 #include "worker.h"
 #include "unreal_plan.h"
 #include "red_rays.h"
-#include "unreal_rays.h"
+#include "frost_rays.h"
 #include "riot.h"
+#include "nier.h"
 #include "worker12.h"
+#include "tank_plan.h"
+#include "walk_plan.h"
+#include "stutter.h"
 #include "workervk.h"
 #include "dx9.h"
 #include "xnb.h"
@@ -157,7 +161,7 @@ struct Game {
     State st;
     int api;  // Unreal games: 11, 12, or 0 if the person has not said which one they play with (taken as 12)
     std::string compiledGame, compiledDriver;  // what the last result was built with
-    int outdated;                              // 0 no, 1 game updated, 2 driver updated, 3 its cache was deleted
+    int outdated;                              // 0 no, 1 game updated, 2 driver updated, 3 its cache was deleted, 4 Epic's overlay turned on or off
     int mode;  // Fortnite: 0 = its Normal mode, 1 = Performance, both in DirectX 12
     bool nine;           // DirectX 9, through DXVK
     const wchar_t* bin;  // DirectX 9: the folder it loads d3d9.dll from, if it is not the exe's, from there
@@ -219,7 +223,22 @@ static bool isSims(const Game& m) { return m.engine && !wcscmp(m.engine, L"Sims 
 // Games without a working DirectX 11 mode: Mortal Shell 2 (reported by the user) and The First Descendant (it only
 // brings shader model 6 shaders).
 static bool isRe(const Game& m) { return m.engine && !wcscmp(m.engine, L"RE"); }  // RE Engine: Resident Evil 4
+static bool isPoe2(const Game& m) { return m.engine && !wcscmp(m.engine, L"PoE2"); }  // Path of Exile 2
 static bool isRed(const Game& m) { return m.engine && !wcscmp(m.engine, L"RED 4"); }  // Cyberpunk 2077
+static bool isMessiah(const Game& m) { return m.engine && !wcscmp(m.engine, L"Messiah"); }  // Where Winds Meet
+// Where Winds Meet keeps its shaders packed and encrypted, and leaves them readable in a folder for each version of DirectX the
+// first time it is opened with it. True if that has not happened yet.
+static bool notOpened(const Game& m, int api) {
+    if (!isMessiah(m) || m.dir.empty()) return false;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((m.dir + L"\\LocalData\\Cache\\LocalShaders\\" + (api == 11 ? L"dx11" : L"dx12") + L"\\*.cache").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return true;
+    FindClose(h);
+    return false;
+}
+static bool isFrost(const Game& m) { return m.engine && !wcscmp(m.engine, L"Frostbite"); }  // Battlefield V
+static bool isStingray(const Game& m) { return m.engine && !wcscmp(m.engine, L"Stingray"); }  // Helldivers 2
+static bool ownList(const Game& m) { return isRed(m) || isMessiah(m) || isFrost(m) || isStingray(m); }  // an engine of their own, in DirectX 12, with nothing to search
 static bool isKeen(const Game& m) { return m.engine && !wcscmp(m.engine, L"Keen"); }  // Enshrouded: Vulkan
 static bool isSource(const Game& m) { return m.engine && !wcscmp(m.engine, L"Source"); }  // Black Mesa, Garry's Mod, Left 4 Dead 2...
 static bool isGmod(const Game& m) { return isSource(m) && m.host && !_wcsicmp(m.host, L"gmod_win64.exe"); }
@@ -230,8 +249,11 @@ static bool isDx9(const Game& m) { return m.nine; }  // any engine, through DXVK
 static wstring localData() { wchar_t v[MAX_PATH] = L""; GetEnvironmentVariableW(L"LOCALAPPDATA", v, MAX_PATH); return v; }
 static bool isFortnite(const Game& m) { return m.paks && !_wcsnicmp(m.paks, L"FortniteGame\\", 13); }  // the card has its modes instead of the version of DirectX
 static bool isRiot(const Game& m) { return m.engine && !wcscmp(m.engine, L"Riot"); }  // League of Legends: DirectX 11
+static bool isNier(const Game& m) { return m.engine && !wcscmp(m.engine, L"PlatinumGames"); }  // NieR:Automata: DirectX 11
+static bool isTank(const Game& m) { return m.engine && !wcscmp(m.engine, L"Tank"); }  // Overwatch, from Steam: DirectX 11 for now
+static bool isPubg(const Game& m) { return m.engine && !wcscmp(m.engine, L"TslGame"); }  // PUBG: an Unreal 4.16 read without its lists of files
+static bool isOwn11(const Game& m) { return isRiot(m) || isNier(m) || isTank(m) || isPubg(m); }  // an engine of their own, in DirectX 11
 // Unreal before 4.26: DirectX 11 is its normal mode, and how it uses DirectX 12 is not known here.
-// The Outlast Trials (project OPP): DirectX 12 paused, because Epic's overlay changes its keys there (see DOCUMENTACION, v134-v139).
 // Resident Evil 2, 3 and 7 without ray tracing (Steam's older branch, "non-RT"): no D3D12\D3D12Core.dll beside the exe. Their
 // DirectX 12 mode draws wrong (seen in RE3, without the recorder), so only DirectX 11.
 static bool reOld(const Game& m) {
@@ -241,9 +263,9 @@ static bool reOld(const Game& m) {
 }
 static bool only11(const Game& m) {
     int a = 0, b = 0;
-    return isRiot(m) || reOld(m) || (m.paks && !_wcsnicmp(m.paks, L"OPP\\", 4)) || (m.paks && m.engine && swscanf(m.engine, L"%d.%d", &a, &b) == 2 && a == 4 && b < 26);
+    return isOwn11(m) || reOld(m) || (m.paks && m.engine && swscanf(m.engine, L"%d.%d", &a, &b) == 2 && a == 4 && b < 26);
 }
-static bool only12(const Game& m) { return isRed(m) || (isRe(m) && !reOld(m)) || isKeen(m) || isDx9(m) || isFortnite(m) || (m.paks && (!_wcsnicmp(m.paks, L"MortalShell2\\", 13) || !_wcsnicmp(m.paks, L"M1\\", 3))); }
+static bool only12(const Game& m) { return isRed(m) || isStingray(m) || isPoe2(m) || (isRe(m) && !reOld(m)) || isKeen(m) || isDx9(m) || isFortnite(m) || (m.paks && (!_wcsnicmp(m.paks, L"MortalShell2\\", 13) || !_wcsnicmp(m.paks, L"M1\\", 3))); }
 
 static bool ignoresCache(const Game& m) {
     // By project folder, as {L"Project\\", exe or nullptr}. None now: Beast of Reincarnation was the last (see `savedMatch`).
@@ -381,7 +403,7 @@ static std::string packagesOf(const Game& m, bool told) {
     };
     std::error_code ec;
     try {
-        if (m.paks && m.engine && !isRe(m) && !isRed(m) && !isKeen(m) && !isRiot(m) && !isDx9(m)) {
+        if (m.paks && m.engine && !isPoe2(m) && !isRe(m) && !ownList(m) && !isKeen(m) && !isOwn11(m) && !isDx9(m)) {
             const std::filesystem::path paks = m.dir + L"\\" + m.paks;
             std::vector<std::filesystem::path> list = unreal::pakFiles(paks);
             for (auto& x : unreal::containers(paks)) list.push_back(x);
@@ -391,6 +413,7 @@ static std::string packagesOf(const Game& m, bool told) {
                 if (!told || !inside) take(x, inside);  // the game may write its own downloads again, so their date says nothing
             }
         } else if (told) return "";
+        else if (isPoe2(m)) { for (auto& x : poe2::bundles(m.dir)) take(x, true); }
         else if (isRe(m)) {
             std::vector<std::filesystem::path> list;
             for (std::filesystem::directory_iterator i(m.dir, ec), end; !ec && i != end; i.increment(ec)) if (!_wcsicmp(i->path().extension().c_str(), L".pak")) list.push_back(i->path());
@@ -711,6 +734,9 @@ static void savePackages(const Game& m, const std::string& now) {
     if (FILE* f = _wfopen(packagesPath(m).c_str(), L"wb")) { fputs(now.c_str(), f); fclose(f); }
 }
 
+static bool epicOverlay(const Game& m);
+static wstring overlayPath(const Game& m);
+static bool overlayChanged(const Game& m);
 static void saveResult() {
     State s;
     update([&] { s = cur->st; });
@@ -722,6 +748,7 @@ static void saveResult() {
     fprintf(f, "%s\n%s\n%u %u %.1f %lu %u\n", cur->compiledGame.c_str(), cur->compiledDriver.c_str(), s.shaders, s.errors,
             s.cacheMB, (unsigned long)s.elapsed, s.skipped);
     worker::closeSafely(f);
+    if (cur->paks && cur->api != 11) if (FILE* o = _wfopen(overlayPath(*cur).c_str(), L"wb")) { fputs(epicOverlay(*cur) ? "1" : "0", o); fclose(o); }
     savePackages(*cur, packagesOf(*cur, toldByLauncher(cur->compiledGame)));
 }
 
@@ -800,6 +827,7 @@ static void checkUpdates(bool now = false) {
         }
         if (changed) m.outdated = 1;
         else if (driver != m.compiledDriver) m.outdated = 2;
+        else if (overlayChanged(m)) m.outdated = 4;
         else m.outdated = cacheBytes[&m - games] == 0 && !busy ? 3 : 0;  // compiled, but the driver's files of the game are gone
     }
 }
@@ -898,6 +926,7 @@ static wstring recordedLevel() {
     return L" level=" + wide(r.substr(2, r.find(' ', 2) - 2));
 }
 
+static wstring messiahLevel(const wstring& work, const wstring& pack, const wstring& host);
 static void compileAll(const wstring& work, const wstring& pack) {
     wchar_t self[32768];
     GetModuleFileNameW(nullptr, self, 32768);
@@ -905,6 +934,8 @@ static void compileAll(const wstring& work, const wstring& pack) {
     if (cur->paks) makeHostFolder(work);
     if (!CopyFileW(self, host.c_str(), FALSE)) { fail(L"Could not create the compile process"); return; }
 
+    const wstring level = isMessiah(*cur) || isTank(*cur) || isPubg(*cur) || isFrost(*cur) ? messiahLevel(work, pack, host) : L"";
+    if (cancel) return;
     DeleteFileW((work + L"\\skipped.txt").c_str());
     removeTree(work + L"\\skipped");
     unsigned long long before = cacheSize();
@@ -918,7 +949,7 @@ static void compileAll(const wstring& work, const wstring& pack) {
         CreatePipe(&rd, &wr, &sa, 1 << 16);
         SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
         PROCESS_INFORMATION pi;
-        wstring args = L"--warm \"" + pack + L"\" " + std::to_wstring(next) + (cur->paks ? L" dry" : plainUnity(*cur) ? L" unity" : isSims(*cur) ? recordedLevel() : L"");
+        wstring args = L"--warm \"" + pack + L"\" " + std::to_wstring(next) + (!level.empty() ? level : cur->paks ? L" dry" : plainUnity(*cur) ? L" unity" : isSims(*cur) ? recordedLevel() : L"");
         bool ok = launch(host, args, work, wr, pi);
         CloseHandle(wr);
         if (!ok) { CloseHandle(rd); fail(L"Could not start the compile process"); return; }
@@ -997,7 +1028,11 @@ static bool savedKey(const Game& m, uint8_t (&key)[32]) { return aes::parse(read
 
 static unsigned rulesOf(const Game& m) {
     if (isRed(m)) return redengine::RULES;
+    if (isMessiah(m)) return messiah::RULES;
+    if (isFrost(m)) return frostbite::OURS;
+    if (isStingray(m)) return stingray::OURS;
     if (isRe(m)) return reengine::RULES;
+    if (isPoe2(m)) return poe2::RULES;
     int major = 0, minor = 0;
     if (m.engine && m.engine[0] == L'?') {  // unknown: with containers of Unreal 5, the most common of its rules
         WIN32_FIND_DATAW fd;
@@ -1011,6 +1046,7 @@ static unsigned rulesOf(const Game& m) {
 // deciding whether it is needed).
 static const bool WITH_DOWNLOADS = false;
 // Reads the shaders and the game's own pipeline list; leaves plan.txt and plan.bin. True if there is a plan.
+static const unsigned POE2_PART = 1;  // more than 1: a test with one of every so many, which is not given to the game
 static bool listOnly = false;  // the last plan only has the game's own list
 static unsigned gameList = 0;  // pipelines in the game's own list
 static unsigned hiddenOnes = 0;  // shaders found inside other files
@@ -1027,7 +1063,7 @@ static bool analyze(const wstring& work) {
             if (cancel) throw Stopped();
             update([&] { cur->st.step = done; cur->st.total = total; });
         };
-        unreal::Plan p = isRed(*cur) ? redengine::plan(cur->dir + L"\\" + cur->paks, work, progress)
+        unreal::Plan p = isPoe2(*cur) ? poe2::plan(cur->dir, work, progress, POE2_PART, 8, 8, 3) : isMessiah(*cur) ? messiah::plan(cur->dir + L"\\" + cur->paks, work, progress) : isFrost(*cur) ? frostbite::plan(cur->dir, work, progress) : isStingray(*cur) ? stingray::plan(cur->dir, work, progress) : isRed(*cur) ? redengine::plan(cur->dir + L"\\" + cur->paks, work, progress)
                        : isRe(*cur) ? reengine::plan(cur->dir, work, progress, exists(olderPath(*cur)))
                                      : unreal::plan(cur->dir + L"\\" + cur->paks, work, progress, keyed ? key : nullptr, rulesOf(*cur), exists(listOnlyPath(*cur)), cur->mode == 1, isFortnite(*cur) ? &ring : nullptr,
                                                     isFortnite(*cur) && WITH_DOWNLOADS ? localData() + L"\\FortniteGame\\Saved\\PersistentDownloadDir\\IoStore\\InstallCache" : wstring(),
@@ -1054,7 +1090,7 @@ static bool analyze(const wstring& work) {
         update([&] {
             cur->st.phase = PLANNED;
             cur->st.shaders = p.shaders;
-            cur->st.message = L"Plan ready: " + std::to_wstring(p.fresh) + (isRed(*cur) || isRe(*cur) ? L" pipelines" : L" pipelines the game does not precompile");
+            cur->st.message = L"Plan ready: " + std::to_wstring(p.fresh) + (ownList(*cur) || isRe(*cur) || isPoe2(*cur) ? L" pipelines" : L" pipelines the game does not precompile");
             cur->st.elapsed = GetTickCount() - cur->st.started;
         });
         return true;
@@ -1172,6 +1208,26 @@ static UINT ownRuntime(const Game& m, wstring& dll) {
 
 // How the game was found to create its pipelines by "Check cache match"; Unreal's way if it was never found.
 static wstring matchPath(const Game& m) { return dataDir() + L"\\match2_" + m.id + (m.mode == 1 ? L"_performance.txt" : L".txt"); }
+// With the overlay of Epic Online Services on, some games ask for every shader with another key: it creates a root signature
+// on the game's device before the game's own, and creating the same one first gives the same keys (Ready or Not, found with a
+// recording and `learn`). Which games: the ones known, and the ones where it was seen after playing (`first` of the match).
+static bool epicOverlay(const Game& m);
+static const unsigned OVERLAYS = 512 | 1024 | 2048;
+static bool overlayGame(const Game& m) {
+    if (m.paks && (!_wcsnicmp(m.paks, L"ReadyOrNot\\", 11) || !_wcsnicmp(m.paks, L"OPP\\", 4))) return true;  // OPP: The Outlast Trials
+    std::vector<uint8_t> t;
+    worker12::Spec s;
+    if (!worker::readFile(matchPath(m).c_str(), t) || t.empty()) return false;
+    t.push_back(0);
+    return s.parse((const char*)t.data()) && s.first & OVERLAYS;
+}
+// If it was on when the game was compiled here: what is compiled one way is no use the other.
+static wstring overlayPath(const Game& m) { return dataDir() + L"\\overlay_" + m.id + L".txt"; }
+static bool overlayChanged(const Game& m) {
+    if (!m.paks || m.api == 11 || !overlayGame(m)) return false;
+    const std::string was = readText(overlayPath(m));
+    return !was.empty() && (was[0] == '1') != epicOverlay(m);
+}
 static worker12::Spec savedMatch(const Game& m) {
     worker12::Spec s;
     if (m.paks && !_wcsnicmp(m.paks, L"M1\\", 3)) s.samplers = 32;  // The First Descendant, found with `learn`
@@ -1185,7 +1241,11 @@ static worker12::Spec savedMatch(const Game& m) {
     // Seen when analyzing the game: 84 = as Borderlands 4, with NVIDIA's crash reports and shader data.
     if (m.paks && m.engine && !isFortnite(m) && exists(dataDir() + L"\\crash_data_" + m.id + L".txt") && exists(worker12::Aftermath::file(m.dir).wstring())) s.aftermath = 84;
     std::vector<uint8_t> t;
+    const worker12::Spec known = s;
     if (worker::readFile(matchPath(m).c_str(), t) && !t.empty()) { t.push_back(0); s.parse((const char*)t.data()); }
+    if (s.first & (32 | 64 | 128 | 256)) s = known;  // left by older searches with the overlay on, that never found it
+    s.first &= ~OVERLAYS;
+    if (m.paks && m.api != 11 && overlayGame(m) && epicOverlay(m)) s.first |= 2048;
     return s;
 }
 
@@ -1333,7 +1393,7 @@ static void compileUnreal(const wstring& work) {
     worker12::Spec testedSpec;
     unrealrays::Match testedMatch;
     const bool raysTested = rulesOf(*cur) == 0 || savedRays(*cur, testedSpec, testedMatch);  // Unreal 5: only the games it is known to match in
-    const bool unrealRays = !isRed(*cur) && raysTested && exists(work + L"\\rays.bin") && !exists(noRaysPath(*cur));
+    const bool unrealRays = !isMessiah(*cur) && !isRed(*cur) && raysTested && exists(work + L"\\rays.bin") && !exists(noRaysPath(*cur));
     if (!isRed(*cur) && !unrealRays) DeleteFileW((raysCountPath(*cur)).c_str());
     wstring raysHow = wide(savedMatch(*cur).text());
     if (unrealRays) {
@@ -1428,10 +1488,14 @@ static void compileUnreal(const wstring& work) {
 // A d3d12.dll placed next to the game's exe that notes every pipeline the game creates. Only on request, and
 // never for games with anti-cheat.
 // In Unity it is a version.dll: with ours as d3d12.dll, PEAK closed (DirectML looks for that name).
-static wstring recorderFile(const Game& m) { return plainUnity(m) ? L"version.dll" : isSims(m) ? L"d3d11.dll" : L"d3d12.dll"; }
+// Also in the games of Unreal with Epic's library: its overlay hooks D3D12CreateDevice in both files called d3d12.dll, ours
+// and Windows', and they call each other for ever (Ready or Not).
+static bool hasEpic(const Game& m);
+static bool asVersion(const Game& m) { return plainUnity(m) || (m.paks && hasEpic(m)); }
+static wstring recorderFile(const Game& m) { return asVersion(m) ? L"version.dll" : isSims(m) ? L"d3d11.dll" : L"d3d12.dll"; }
 static wstring recorderPath(const Game& m) {
     wstring old = hostFolder(m) + L"\\d3d12.dll";  // the one v73 left in Unity games, to take it away
-    return plainUnity(m) && readText(old).find("ShaderWarmRecorder") != std::string::npos ? old : hostFolder(m) + L"\\" + recorderFile(m);
+    return asVersion(m) && readText(old).find("ShaderWarmRecorder") != std::string::npos ? old : hostFolder(m) + L"\\" + recorderFile(m);
 }
 static bool isRecorder(const wstring& file) { return readText(file).find("ShaderWarmRecorder") != std::string::npos; }
 static wstring recordingPath(const Game& m) {
@@ -1471,7 +1535,7 @@ static wstring antiCheatIn(const wstring& dir, int depth) {
         {"pbsvc.exe", L"PunkBuster"}, {"pbsv.dll", L"PunkBuster"}, {"equ8_conf.json", L"EQU8"}, {"arbiter.dll", L"Arbiter"}, {"elytra.exe", L"Elytra"}, {"vgk.sys", L"Riot Vanguard"},
         {"vgc.exe", L"Riot Vanguard"}, {"genshinimpact.exe", L"HoYoverse's anti-cheat"}, {"yuanshen.exe", L"HoYoverse's anti-cheat"}, {"starrail.exe", L"HoYoverse's anti-cheat"}, {"zenlesszonezero.exe", L"HoYoverse's anti-cheat"},
         {"bh3.exe", L"HoYoverse's anti-cheat"}, {"league of legends.exe", L"Riot Vanguard"}, {"valorant.exe", L"Riot Vanguard"}, {"warframe.x64.exe", L"Warframe's own anti-cheat"}, {"nep2.dll", L"NetEase's anti-cheat"},
-        {"narakabladepoint.exe", L"NetEase's anti-cheat"}, {"marvel-win64-shipping.exe", L"NetEase's anti-cheat"}, {"discovery.exe", L"Elytra"}, {"pathofexile.exe", L"Path of Exile's own anti-cheat"},
+        {"narakabladepoint.exe", L"NetEase's anti-cheat"}, {"marvel-win64-shipping.exe", L"NetEase's anti-cheat"}, {"discovery.exe", L"Elytra"}, {"wwm.exe", L"NetEase's own protection"}, {"overwatch.exe", L"Blizzard's anti-cheat"}, {"pathofexile.exe", L"Path of Exile's own anti-cheat"},
         {"pathofexilesteam.exe", L"Path of Exile's own anti-cheat"}, {"robloxplayerbeta.exe", L"Hyperion"}, {"cod.exe", L"Ricochet"}, {".build.info", L"Battle.net's anti-cheat"}, {".product.db", L"Battle.net's anti-cheat"}};
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
@@ -1565,6 +1629,68 @@ static void replay11(const wstring& work, const wstring& pack) {
 enum Task { ANALYZE, COMPILE, COMPARE, CHECK, PLAYED, LEARN, LEARNRAYS };
 static Task task = COMPILE;
 
+// Where Winds Meet, DirectX 11: the driver files what it compiles under the feature level too, and it cannot be recorded (it is
+// an online game). The game has been opened in that mode, so its own shaders are there: a sample of all of them is compiled
+// with each level, and the right one is that in which some were already compiled. A "?" before the level: not found, a guess.
+static wstring messiahLevel(const wstring& work, const wstring& pack, const wstring& host) {
+    const wstring file = dataDir() + L"\\level" + suffix(*cur) + L".txt";
+    std::string saved = readText(file);
+    while (!saved.empty() && (unsigned char)saved.back() <= ' ') saved.pop_back();
+    if (!saved.empty() && saved[0] != '?') return L" level=" + wide(saved);
+    const std::string guess = saved.empty() ? "" : saved.substr(1);
+    const wstring sample = work + L"\\sample.bin";
+    {
+        worker::Mapped all;
+        FILE* f = all.open(pack.c_str()) ? _wfopen(sample.c_str(), L"wb") : nullptr;
+        if (!f) return L" level=b000";
+        const unsigned every = std::max(1u, cur->st.shaders / 800);
+        unsigned i = 0;
+        for (size_t at = 0; at + 4 <= all.size(); i++) {
+            const size_t size = 4 + (size_t)(dxbc::u32(&all[at]) & 0x7fffffff);
+            if (size > all.size() - at) break;
+            if (i % every == 0) fwrite(&all[at], 1, size, f);
+            at += size;
+        }
+        fclose(f);
+    }
+    const std::string program = [] { std::string t = utf8(cur->host); for (char& c : t) c = (char)tolower((unsigned char)c); return t; }();
+    std::map<worker12::CacheKey, uint32_t> times;
+    for (auto& e : worker12::cacheEntries(program)) if (e.type == 0x11) times[e.key] = e.when;
+    if (times.empty()) {  // nothing to compare with: every level would find what the one before it has just compiled
+        DeleteFileW(sample.c_str());
+        if (FILE* f = _wfopen((work + L"\\level.txt").c_str(), L"wb")) { fprintf(f, "Nothing from this game in the cache yet. Used: %s\n", guess.empty() ? "b000" : guess.c_str()); fclose(f); }
+        return L" level=" + wide(guess.empty() ? "b000" : guess);
+    }
+    FILE* log = _wfopen((work + L"\\level.txt").c_str(), L"wb");
+    if (log) fprintf(log, "Compiled by the game or by this app before: %zu\n\nlevel  already there  new\n", times.size());
+    std::string best;
+    unsigned most = 0;
+    for (const char* level : {"b000", "b100", "c000", "c100"}) {
+        if (cancel) break;
+        update([&] { cur->st.phase = COMPARING; cur->st.step = cur->st.total = 0; cur->st.message = L"Finding how the game starts DirectX 11..."; });
+        runHelper(host, L"--warm \"" + sample + L"\" 0 level=" + wide(level), work, [](const std::string&, unsigned, unsigned) {});
+        for (int i = 0; i < 30 && !cancel; i++) Sleep(100);  // the driver writes a little later
+        unsigned there = 0, fresh = 0;
+        for (auto& e : worker12::cacheEntries(program)) {
+            if (e.type != 0x11) continue;
+            auto t = times.find(e.key);
+            if (t == times.end()) { fresh++; times[e.key] = e.when; continue; }
+            if (t->second != e.when) { there++; t->second = e.when; }
+        }
+        if (log) { fprintf(log, "%s   %13u  %u\n", level, there, fresh); fflush(log); }
+        if (level != guess && there > most) { most = there; best = level; }  // with the guess, those there are this app's
+        // Enough: what comes next would find what this one has just compiled (the key was the same with the four in Where Winds Meet).
+        if (level != guess && there >= 10) break;
+    }
+    const bool found = most >= 10;
+    if (!found) best = guess.empty() ? "b000" : guess;
+    if (log) { fprintf(log, "\n%s%s\n", found ? "The game's: " : "Not found; used: ", best.c_str()); fclose(log); }
+    DeleteFileW(sample.c_str());
+    if (!cancel) if (FILE* f = _wfopen(file.c_str(), L"wb")) { fprintf(f, "%s%s", found ? "" : "?", best.c_str()); fclose(f); }
+    update([&] { cur->st.message.clear(); });
+    return L" level=" + wide(best);
+}
+
 static void unreal11(const wstring& work) {
     int riotMissing = -1;  // after looking in every archive
     struct Stopped {};
@@ -1609,10 +1735,44 @@ static void unreal11(const wstring& work) {
                 if (report.f) fprintf(report.f, "\nIn all: %u archives, %u files, %u shaders that are not in ShaderCache.dx11.wad.client, %u unreadable\n", (unsigned)all.size(), sum.files, sum.missing, sum.bad);
                 riotMissing = (int)sum.missing;
             }
-        } else if (isRe(*cur)) p = reengine::plan(cur->dir, work, [](unsigned done, unsigned total) {
+        } else if (isNier(*cur)) {
+            struct Pack { FILE* f; ~Pack() { if (f) fclose(f); } } out{_wfopen(pack.c_str(), L"wb")};
+            if (!out.f) throw std::runtime_error("cannot write to the work folder");
+            std::string report;
+            std::set<std::string> known;
+            p.shaders = nier::extract(cur->dir + L"\\" + cur->paks, out.f, [](unsigned done, unsigned total) {
+                if (cancel) throw Stopped();
+                update([&] { cur->st.step = done; cur->st.total = total; });
+            }, report, &known);
+            if (!p.shaders) throw std::runtime_error("there were no shaders in its archives");
+            if (task == ANALYZE) {  // also every other file, in case there are more shaders somewhere else
+                report += "\nEvery file of every archive:\n";
+                const nier::Found all = nier::look(cur->dir + L"\\" + cur->paks, known, [](unsigned done, unsigned total) { update([&] { cur->st.step = done; cur->st.total = total; }); return !cancel; }, report);
+                if (cancel) throw Stopped();
+                report += "\nIn all: " + std::to_string(all.archives) + " archives, " + std::to_string(all.files) + " files, " + std::to_string(all.shaders) + " shaders in " + std::to_string(all.withShaders) + " of them; " + std::to_string(all.missing) + " not in the list, " + std::to_string(all.bad) + " files not read\n";
+                riotMissing = (int)all.missing;
+            }
+            if (FILE* f = _wfopen((work + L"\\plan.txt").c_str(), L"wb")) { fprintf(f, "NieR:Automata: %u different DirectX 11 shaders\n\n%s", p.shaders, report.c_str()); fclose(f); }
+        } else if (isPubg(*cur)) p = walk::pack11(cur->dir + L"\\" + cur->paks, pack, work, [](unsigned done, unsigned total) {
+            if (cancel) throw Stopped();
+            update([&] { cur->st.step = done; cur->st.total = total; });
+        });
+        else if (isFrost(*cur)) p = frostbite::plan(cur->dir, work, [](unsigned done, unsigned total) {
+            if (cancel) throw Stopped();
+            update([&] { cur->st.step = done; cur->st.total = total; });
+        }, true);
+        else if (isTank(*cur)) p = tank::pack11(cur->dir, pack, work, [](unsigned done, unsigned total) {
+            if (cancel) throw Stopped();
+            update([&] { cur->st.step = done; cur->st.total = total; });
+        });
+        else if (isRe(*cur)) p = reengine::plan(cur->dir, work, [](unsigned done, unsigned total) {
             if (cancel) throw Stopped();
             update([&] { cur->st.step = done; cur->st.total = total; });
         }, false, pack);
+        else if (isMessiah(*cur)) p = messiah::pack11(cur->dir + L"\\LocalData\\Cache\\LocalShaders\\dx11", pack, work, [](unsigned done, unsigned total) {
+            if (cancel) throw Stopped();
+            update([&] { cur->st.step = done; cur->st.total = total; });
+        });
         else p = unreal::extract11(cur->dir + L"\\" + cur->paks, pack, [](unsigned done, unsigned total) {
             if (cancel) throw Stopped();
             update([&] { cur->st.step = done; cur->st.total = total; });
@@ -1622,7 +1782,7 @@ static void unreal11(const wstring& work) {
             cur->st.shaders = p.shaders;
             cur->st.phase = PLANNED;
             cur->st.message = L"Ready: " + std::to_wstring(p.shaders) + L" DirectX 11 shaders";
-            if (riotMissing >= 0) cur->st.message += L"; " + std::to_wstring(riotMissing) + L" more outside the main archive";
+            if (riotMissing >= 0) cur->st.message += L"; " + std::to_wstring(riotMissing) + (isNier(*cur) ? L" more in the rest of its files" : L" more outside the main archive");
             cur->st.elapsed = GetTickCount() - cur->st.started;
         });
     } catch (Stopped&) {
@@ -1634,6 +1794,7 @@ static void unreal11(const wstring& work) {
     if (task != COMPILE || cancel) return;
     update([&] { cur->st.message.clear(); });
     compileAll(work, pack);
+    if (isMessiah(*cur) || isTank(*cur) || isPubg(*cur) || isFrost(*cur)) DeleteFileW(pack.c_str());  // some GB, and made again in seconds
 }
 
 static unsigned offerLearn = 0;  // how many shaders it could recover; asked when the job ends
@@ -1847,20 +2008,28 @@ static const UINT WM_OFFER = WM_APP + 1, WM_CHOOSE = WM_APP + 2;
 
 // After compiling and playing: how much of what was compiled the game used, read from the driver's cache.
 // The overlay of Epic Online Services changes the key of every shader (The Outlast Trials: 2 of ours used with it, 7,850
-// without it), and nothing done here has given the same keys. True if Windows has it on and the game brings Epic's library.
+// without it); see `overlayGame`. True if Windows has it on and the game brings Epic's library.
 static const unsigned OVERLAY = ~0u;  // in offerLearn: tell about it instead
 static bool epicOverlay(const Game& m) {
     wchar_t folder[1024];
     bool on = false;
     for (HKEY root : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
         DWORD size = sizeof folder;
-        on = on || (!RegGetValueW(root, L"SOFTWARE\\Epic Games\\EOS", L"OverlayPath", RRF_RT_REG_SZ, nullptr, folder, &size) && *folder);
+        on = on || (!RegGetValueW(root, L"SOFTWARE\\Epic Games\\EOS", L"OverlayPath", RRF_RT_REG_SZ, nullptr, folder, &size) && *folder && exists(wstring(folder) + L"\\EOSOVH-Win64-Shipping.dll"));
     }
-    if (!on) return false;
+    return on && hasEpic(m);
+}
+static bool hasEpic(const Game& m) {  // the game brings Epic's library
+    static std::map<wstring, bool> known;  // the menu asks every time
+    static std::mutex one;
+    std::lock_guard<std::mutex> guard(one);
+    auto it = known.find(m.dir);
+    if (it != known.end()) return it->second;
+    bool& has = known[m.dir];
     std::error_code ec;
     for (std::filesystem::recursive_directory_iterator i(m.dir, std::filesystem::directory_options::skip_permission_denied, ec), end; !ec && i != end; i.increment(ec))
-        if (!_wcsicmp(i->path().filename().c_str(), L"EOSSDK-Win64-Shipping.dll")) return true;
-    return false;
+        if (!_wcsicmp(i->path().filename().c_str(), L"EOSSDK-Win64-Shipping.dll")) return has = true;
+    return has = false;
 }
 
 static void afterPlaying(const wstring& work) {
@@ -1879,14 +2048,14 @@ static void afterPlaying(const wstring& work) {
     std::vector<uint8_t> d;
     if (code) { fail(L"Could not read the cache (code " + std::to_wstring(code) + L")"); return; }
     worker::readFile(index.c_str(), d);
-    WIN32_FILE_ATTRIBUTE_DATA a = {};
-    GetFileAttributesExW(statePath(*cur).c_str(), GetFileExInfoStandard, &a);
-    uint64_t done = ((uint64_t)a.ftLastWriteTime.dwHighDateTime << 32 | a.ftLastWriteTime.dwLowDateTime) / 10000000 - 11644473600ull;
+    const uint64_t done = compiledAt();
     // Final code has type 0x41. When a game asks for it, the driver also writes a part of type 0x11, with the same key
     // plus 16; the improved versions (0x42) have keys of their own.
     using Key = std::pair<uint64_t, uint64_t>;
     std::map<Key, uint32_t> code41;
     std::vector<Key> asked;
+    unsigned before11 = 0;
+    unsigned whole = 0;  // 0x81: another part that goes with each shader the game reads
     unsigned ours = 0, used = 0, added = 0, improved = 0, same = 0;  // same: compiled by the game though ours had that very code
     std::set<uint64_t> codes;
     std::vector<uint64_t> theirs;
@@ -1904,6 +2073,7 @@ static void afterPlaying(const wstring& work) {
             if (when <= done) { ours++; codes.insert(sum); } else { added++; theirs.push_back(sum); }
         }
         if (type == 0x11 && when > done) { k.first -= 16; asked.push_back(k); }
+        if (type == 0x81 && when > done) whole++;
         if (type == 0x42 && when > done) improved++;
     }
     for (uint64_t sum : theirs) same += codes.count(sum) != 0;
@@ -1927,6 +2097,7 @@ static void afterPlaying(const wstring& work) {
                 bool mine = i >= a && i < b, later = file[i].when > done;
                 ours += mine;
                 used += mine && later;
+                before11 += later && i < a;  // compiled before, by the game itself or in another compile
                 added += later && i >= b;  // what comes before was there when the compile ended
             }
             file.clear();
@@ -1956,7 +2127,12 @@ static void afterPlaying(const wstring& work) {
     const uint64_t began = done - std::min<uint64_t>(done, lasted / 1000 + 30);
     unsigned early = 0;  // the same key as ours or not: compiling something that is already there leaves nothing new
     if (lasted) for (const Key& k : asked) { auto c = code41.find(k); early += c != code41.end() && c->second < began; }
+    early += before11;
+    used += before11;
     for (const Key& k : asked) { auto c = code41.find(k); used += c != code41.end() && c->second <= done; }
+    // Where Winds Meet renews the time of 0x11 in few of those it reads (743) and that of 0x81 in all (10,594; its recording has
+    // 10,536 shaders). In Final Fantasy VII Rebirth both say the same (18,140 and 18,151).
+    if (!code41.empty() && whole > added) used = std::max(used, std::min(ours, whole - added));
     // From driver 621.01 on, what DirectX 12 compiles is told by Windows' cache.
     std::string windowsSays;
     bool atLeast = false;  // `used` is only what shows: Windows does not say what was read
@@ -1977,6 +2153,16 @@ static void afterPlaying(const wstring& work) {
             ours = (unsigned)code->second.ours;
             used = std::max({used, (unsigned)code->second.used, improved});
             atLeast = !code->second.used;
+            const auto by = d3ds::levels(wc.file, wc.last);
+            windowsSays += "Of what was added, by the driver's own mark: " + std::to_string(by.first) + " compiled when asked for, " + std::to_string(by.second) + " improved later\n";
+            // Path of Exile 2: NVIDIA's file has only a few of what the game compiles (7 of thousands), so the mark says it.
+            if (isPoe2(*cur) && by.first + by.second == code->second.added) {
+                added = (unsigned)by.first;
+                improved = (unsigned)by.second;
+                used = improved > added ? improved - added : 0;  // what the game compiled may be improved too
+                atLeast = true;
+                d3ds::write(wc.file, wc.last, work + L"\\poe2_added.txt");
+            }
         }
     }
     if (FILE* f = _wfopen((work + L"\\played.txt").c_str(), L"wb")) {
@@ -1996,15 +2182,22 @@ static void afterPlaying(const wstring& work) {
                         : (atLeast ? L"The game used at least " : L"The game used ") + std::to_wstring(used) + L" of ours and compiled " + std::to_wstring(added) + L" itself" + (raysBefore ? L". Ray tracing: " + std::to_wstring(raysUsed) + L" and " + std::to_wstring(raysAdded) : raysAdded ? L". Ray tracing: 0 and " + std::to_wstring(raysAdded) : wstring());
     });
     // Many with the same code: the game describes its pipelines in another way, which `learn` may find.
-    offerLearn = cur->paks && !isRed(*cur) && cur->api != 11 && !exists(matchPath(*cur)) && ((same >= 100 && same > (used + added) / 10) || (added >= 1000 && used < added / 10)) ? std::max(same, added) : 0;
-    if (cur->paks && cur->api != 11 && added >= 1000 && used < added / 10 && epicOverlay(*cur)) offerLearn = OVERLAY;
+    offerLearn = cur->paks && !isPoe2(*cur) && !ownList(*cur) && cur->api != 11 && !exists(matchPath(*cur)) && ((same >= 100 && same > (used + added) / 10) || (added >= 1000 && used < added / 10)) ? std::max(same, added) : 0;
+    if (cur->paks && !isPoe2(*cur) && cur->api != 11 && added >= 1000 && used < added / 10 && epicOverlay(*cur)) offerLearn = OVERLAY;
 }
 
 // When the last compile ended, as the driver's cache counts time.
 static uint64_t compiledAt() {
-    WIN32_FILE_ATTRIBUTE_DATA a = {};
-    if (!GetFileAttributesExW(statePath(*cur).c_str(), GetFileExInfoStandard, &a)) return 0;  // never: everything there is the game's
-    return ((uint64_t)a.ftLastWriteTime.dwHighDateTime << 32 | a.ftLastWriteTime.dwLowDateTime) / 10000000 - 11644473600ull;
+    auto when = [](const wstring& file) {
+        WIN32_FILE_ATTRIBUTE_DATA a = {};
+        if (!GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &a)) return 0ull;
+        return ((unsigned long long)a.ftLastWriteTime.dwHighDateTime << 32 | a.ftLastWriteTime.dwLowDateTime) / 10000000 - 11644473600ull;
+    };
+    const uint64_t state = when(statePath(*cur));
+    if (!state) return 0;  // never: everything there is the game's
+    // The data folder of an older version may have been copied over it after compiling: result.txt tells when it really was. It is
+    // only written in DirectX 12.
+    return only12(*cur) || (isFrost(*cur) && cur->api != 11) ? std::max<uint64_t>(state, when(exeDir() + L"\\work\\" + cur->id + L"\\result.txt")) : state;
 }
 static wstring askedPath(const Game& m) { return dataDir() + L"\\asked_" + m.id + L".bin"; }
 // What the game asked for after the last compile, as it was before the first `learn` touched the cache. Empty if none.
@@ -2024,13 +2217,19 @@ static std::vector<worker12::CacheKey> savedAsked() {
 // variation after another, and keeps the one that renews the most of those entries. Leaves learn.txt and the match.
 static void learn(const wstring& work) {
     const std::string program = [] { std::string s = utf8(cur->host); for (char& c : s) c = (char)tolower((unsigned char)c); return s; }();
-    const worker12::Spec before = savedMatch(*cur);
+    worker12::Spec before = savedMatch(*cur);
+    before.first &= ~OVERLAYS;
     std::vector<worker12::CacheKey> list = savedAsked();
     std::map<worker12::CacheKey, uint32_t> times;
     std::vector<worker12::CacheEntry> all = worker12::cacheEntries(program);
     uint64_t done = compiledAt();
     bool fresh = list.empty();
-    for (auto& e : all) if (e.type == 0x11) { times[e.key] = e.when; if (fresh && e.when > done) list.push_back(e.key); }
+    // With Epic's overlay on and off by turns, the game has used ours too: what is looked for is only what it compiled itself.
+    std::set<worker12::CacheKey> itself;
+    const bool overlay = epicOverlay(*cur);
+    if (overlay) for (auto& e : all) if (e.type == 0x41 && e.when > done) itself.insert(e.key);
+    const bool apart = itself.size() >= 1000;
+    for (auto& e : all) if (e.type == 0x11) { times[e.key] = e.when; if (fresh && e.when > done && (!apart || itself.count(e.key))) list.push_back(e.key); }
     if (list.size() < 100) { fail(L"The game has not left enough in the cache: compile, play for a few minutes and try again"); return; }
     std::sort(list.begin(), list.end());
     list.erase(std::unique(list.begin(), list.end()), list.end());
@@ -2157,19 +2356,25 @@ static void learn(const wstring& work) {
     // The overlay of Epic Online Services is on and the game brings Epic's SDK (The Outlast Trials): start that SDK first
     // (`first` 256), alone, with the DirectX 11 device kept, and with the crash reports that have helped there; always tried,
     // whatever was found before, so the answer about the overlay is in learn.txt.
-    if (epicOverlay(*cur)) {
-        fprintf(log.f, "\nEpic's overlay (its SDK started first; see eos_log.txt)\n");
-        for (unsigned ahead : {256u, 256u | 64u})
-            for (unsigned a : {best.aftermath, 84u}) {
-                worker12::Spec s = best;
-                s.first = ahead;
-                s.aftermath = a;
-                if (tried.count(s.text())) continue;
-                unsigned n = test(s, "");
-                if (cancel || broken) return;
-                if (n > top) { top = n; best = s; }
-            }
-        known = known || enough();
+    bool overlayOnly = false;
+    if (overlay) {
+        fprintf(log.f, "\nEpic's overlay: the pipeline it creates before the game's (2048 its root signature only, 512 with shaders of ours, 1024 with its own)\n");
+        // The game has asked for a part of the plan, so only that part of the sample can match.
+        const unsigned enoughHere = std::max(40u, (unsigned)(most * share / 3));
+        fprintf(log.f, "Of the sample about %.0f can match; %u are enough\n", most * share, enoughHere);
+        const unsigned tests[] = {2048, 512, 1024, 2048 | 64, 512 | 64, 512 | 32, 1024 | 256, 512 | 256};
+        update([&] { cur->st.step = step = 0; cur->st.total = (unsigned)std::size(tests); });
+        for (unsigned ahead : tests) {
+            worker12::Spec s = best;
+            s.first = ahead;
+            unsigned n = test(s, "");
+            if (cancel || broken) return;
+            if (n > top) { top = n; best = s; }
+            if (top > enoughHere) break;
+        }
+        overlayOnly = true;  // the long searches never helped with the overlay on (The Outlast Trials, Ready or Not)
+        known = stop = true;
+        if (top <= enoughHere) { best = before; top = first; }
         fputc('\n', log.f);
     }
     // Not even the code is the game's, and the game brings NVIDIA's crash reports: that comes before anything else.
@@ -2291,7 +2496,7 @@ static void learn(const wstring& work) {
     }
     if (cancel || broken) return;
     // The same for compute shaders alone: in Gears of War: E-Day theirs is the same code with another key.
-    if (rulesOf(*cur) && rulesOf(*cur) != redengine::RULES && top > first) {
+    if (rulesOf(*cur) && rulesOf(*cur) != redengine::RULES && top > first && !overlayOnly) {
         fprintf(log.f, "\nOnly compute shaders\n");
         unsigned n = test(best, "", -4);
         if (cancel || broken) return;
@@ -2324,7 +2529,7 @@ static void learn(const wstring& work) {
         }
     }
     if (cancel || broken) return;
-    if (rulesOf(*cur) && rulesOf(*cur) != redengine::RULES && top > first) {
+    if (rulesOf(*cur) && rulesOf(*cur) != redengine::RULES && top > first && !overlayOnly) {
         std::vector<std::pair<unsigned, unsigned>> classes;  // how many, which
         runHelper(hostPath(work), L"--try12 \"" + work + L"\\plan.bin\" " + wide(best.text()) + L" -2", work,
                   [&](const std::string& w, unsigned a, unsigned b) { if (w == "CLASS" && b >= 50) classes.push_back({b, a}); });
@@ -2371,7 +2576,7 @@ static void learn(const wstring& work) {
 }
 
 // ---------------------------------------------------------------- Enshrouded (Vulkan)
-// Entries in NVIDIA's cache for Vulkan: every .toc file has a 32-byte header and 24 bytes for each one.
+// Entries in NVIDIA's cache for Vulkan: every .toc file has a 32-byte header and 24 or 32 bytes for each one.
 static unsigned vulkanEntries(std::string* list = nullptr) {
     wchar_t local[MAX_PATH] = L"";
     GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
@@ -2382,7 +2587,9 @@ static unsigned vulkanEntries(std::string* list = nullptr) {
         std::error_code e;
         uint64_t size = std::filesystem::file_size(i->path(), e);
         if (e || size < 32) continue;
-        size = (size - 32) / 24;
+        unsigned char head[8] = {};  // version 4 of the file has 64-bit positions: 32 bytes for each entry
+        if (FILE* f = _wfopen(i->path().c_str(), L"rb")) { if (fread(head, 1, 8, f) != 8) head[6] = 0; fclose(f); }
+        size = (size - 32) / ((head[6] | head[7] << 8) >= 4 ? 32 : 24);
         n += size;
         if (list) *list += std::to_string(size) + " " + utf8(i->path().wstring()) + "\n";
     }
@@ -3155,9 +3362,12 @@ static DWORD WINAPI job(void*) {
     work += L"\\" + wstring(cur->id);  // each game has its own folder
     CreateDirectoryW(work.c_str(), nullptr);
     wstring pack = work + L"\\shaders.bin";
-    const bool windows = task != PLAYED && readsDxCache(*cur) && !isRiot(*cur) && nvidiaNumber() >= 62101;
-    SetEnvironmentVariableW(L"SHADERWARM_WINDOWS_CACHE", windows ? L"1" : nullptr);  // for the helper
+    const bool windows = task != PLAYED && !(isPoe2(*cur) && POE2_PART > 1) && readsDxCache(*cur) && !isRiot(*cur) && nvidiaNumber() >= 62101;
+    const bool trial = isPoe2(*cur) && POE2_PART > 1 && task != PLAYED;  // what is compiled is only compared: it does not go to the game
+    if (trial) { std::error_code ec; std::filesystem::remove_all(d3ds::folder(hostPath(work)), ec); }
+    SetEnvironmentVariableW(L"SHADERWARM_WINDOWS_CACHE", windows || trial ? L"1" : nullptr);  // for the helper
     if (gameRunning(*cur)) fail(L"Close " + wstring(cur->name) + L" first");
+    else if (ULARGE_INTEGER room = {}; isPoe2(*cur) && task == COMPILE && GetDiskFreeSpaceExW(d3ds::root().substr(0, 3).c_str(), &room, nullptr, nullptr) && room.QuadPart < 35ull << 30) fail(L"Path of Exile 2 needs 35 GB free on the disk with the shader cache");
     else if (windows && !lend(*cur, hostPath(work))) { giveBack(*cur); fail(L"Something is using the game's cache in D3DSCache: see windows_cache.txt"); }
     else if (cur->paks) {
         unrealJob(work);
@@ -3210,6 +3420,14 @@ static DWORD WINAPI job(void*) {
     DeleteFileW((work + L"\\" + cur->exe).c_str());
     removeTree(work + L"\\raw");
     removeTree(work + L"\\scan");
+    if (trial) {
+        long long n = 0;
+        for (auto& f : d3ds::files(d3ds::folder(hostPath(work)))) n += d3ds::marks(f, work + L"\\poe2_marks.txt");
+        std::error_code ec;
+        std::filesystem::remove_all(d3ds::folder(hostPath(work)), ec);
+        update([&] { if (cur->st.phase != FAILED_ && n) cur->st.message = L"Test finished: " + std::to_wstring(n) + L" keys saved. Nothing was given to the game"; });
+    }
+    if (windows && isPoe2(*cur) && task == COMPILE) for (auto& f : d3ds::files(d3ds::folder(hostPath(work)))) d3ds::codes(f, work + L"\\poe2_codes.bin");  // to study
     if (windows && !giveBack(*cur)) update([&] { cur->st.message = L"Compiled, but it could not be handed to the game: restart this app. See windows_cache.txt"; });
     if (cancel) loadResult(*cur);
     update([&] { if (cur->st.phase == FAILED_) cur->st.elapsed = GetTickCount() - cur->st.started; });
@@ -3420,8 +3638,8 @@ static void startJob(Game& m, Task what) {
     cacheBytes[&m - games] = -1;  // it is about to change
     if (only12(m) && m.api != 12) setApi(m, 12);
     if (only11(m) && m.api != 11) setApi(m, 11);
-    if (m.paks && m.engine && !m.api) setApi(m, 12);  // what the card shows until the person picks another
-    if (m.paks && !isRed(m) && !isRe(m) && !isKeen(m) && !isRiot(m) && !isDx9(m) && !isFortnite(m) && !unlocked(m)) return;  // Fortnite: only small packages are locked
+    if (m.paks && m.engine && !m.api) setApi(m, isMessiah(m) && readText(m.dir + L"\\LocalData\\last_graphics_api.tag").compare(0, 4, "dx11") == 0 ? 11 : 12);  // what the card shows until the person picks another
+    if (m.paks && !isPoe2(m) && !ownList(m) && !isRe(m) && !isKeen(m) && !isOwn11(m) && !isDx9(m) && !isFortnite(m) && !unlocked(m)) return;  // Fortnite: only small packages are locked
     if (what == COMPILE && isDx9(m) && (!antiCheatAllowed(window, m) || !dxvkAllowed(window, m))) return;
     if (what == COMPILE && isRiot(m) && vanguardRunning() &&
         MessageBoxW(window, L"Riot Vanguard is running, so League of Legends or the Riot client may still be open.\n\n"
@@ -3458,7 +3676,7 @@ static std::vector<wstring> subfolders(const wstring& dir) {
 }
 
 // ---- games found by their engine
-struct UnrealFound { wstring dir, paks, host, exe, name; int major = 0, minor = 0; bool unity = false, red = false, re = false, keen = false, riot = false, nine = false, source = false, rage = false, unity9 = false, xna = false, sims = false, any = false; wstring engine, bin, newer; };
+struct UnrealFound { wstring dir, paks, host, exe, name; int major = 0, minor = 0; bool unity = false, red = false, messiah = false, tank = false, pubg = false, frost = false, stingray = false, re = false, keen = false, riot = false, nier = false, poe2 = false, nine = false, source = false, rage = false, unity9 = false, xna = false, sims = false, any = false; wstring engine, bin, newer; };
 
 // Name and engine version, which Unreal writes in the exe as its product version.
 static void readExe(const wstring& exe, UnrealFound& f) {
@@ -3535,6 +3753,8 @@ static bool unrealIn(const wstring& dir, UnrealFound& f) {
         readExe(dir + L"\\" + exe, f);
         if (!_wcsicmp(inside.c_str(), L"ProjectPBZ\\")) { f.major = 5; f.minor = 7; f.name = L"Phantom Blade Zero"; }  // its exe does not say
         if (!_wcsicmp(inside.c_str(), L"FortniteGame\\")) { f.major = 6; f.minor = 0; f.name = L"Fortnite"; }  // its exe gives the number of the game
+        // A 4.26 of Square Enix with mesh shaders. Its root signatures are those of 5.1 with two changes (seen in a recording).
+        if (!_wcsicmp(f.host.c_str(), L"ff7rebirth_.exe")) { f.major = 5; f.minor = 1; f.name = L"Final Fantasy VII Rebirth"; }
         if (!_wcsicmp(f.host.c_str(), L"HTGame.exe")) f.name = L"Neverness to Everness";
         if (!_wcsicmp(inside.c_str(), L"SilverPalace\\")) f.name = L"Silver Palace";
         if (!_wcsicmp(inside.c_str(), L"b1\\") && !_wcsicmp(f.host.c_str(), L"b1-Win64-Shipping.exe")) {
@@ -3579,6 +3799,17 @@ static bool unityIn(const wstring& dir, UnrealFound& f) {
 }
 
 // REDengine 4: Cyberpunk 2077 is the only game with it so far.
+static bool messiahIn(const wstring& dir, UnrealFound& f) {
+    if (!exists(dir + L"\\Engine\\Binaries\\Win64r\\wwm.exe")) return false;
+    f = UnrealFound();
+    f.dir = dir;
+    f.paks = L"LocalData\\Cache\\LocalShaders\\dx12";
+    f.host = L"wwm.exe";
+    f.exe = L"Engine\\Binaries\\Win64r\\" + f.host;
+    f.name = L"Where Winds Meet";
+    f.messiah = true;
+    return true;
+}
 static bool redIn(const wstring& dir, UnrealFound& f) {
     if (!exists(dir + L"\\bin\\x64\\Cyberpunk2077.exe") || !exists(dir + L"\\engine\\shader_final.cache")) return false;
     f = UnrealFound();
@@ -3615,6 +3846,22 @@ static bool keenIn(const wstring& dir, UnrealFound& f) {
     f.keen = true;
     return true;
 }
+// Path of Exile 2: only its files are read. It checks its own ones and tells its server (seen with our version.dll in the
+// offline copy), so the recorder is never offered for it.
+static bool poe2In(const wstring& dir, UnrealFound& f) {
+    return false;  // still being tried
+    if (!exists(dir + L"\\Bundles2\\ShadersDX12\\Folders")) return false;
+    for (const wchar_t* exe : {L"PathOfExileSteam.exe", L"PathOfExile.exe"}) if (exists(dir + L"\\" + exe)) {
+        f = UnrealFound();
+        f.dir = dir;
+        f.paks = L"Bundles2";
+        f.host = f.exe = exe;
+        f.name = L"Path of Exile 2";
+        f.poe2 = true;
+        return true;
+    }
+    return false;
+}
 static bool riotIn(const wstring& dir, UnrealFound& f) {
     if (!exists(dir + L"\\Game\\League of Legends.exe") || !exists(dir + L"\\" + riot::ARCHIVE)) return false;
     f = UnrealFound();
@@ -3624,6 +3871,59 @@ static bool riotIn(const wstring& dir, UnrealFound& f) {
     f.exe = L"Game\\" + f.host;
     f.name = L"League of Legends";
     f.riot = true;
+    return true;
+}
+// The one from Steam. The one from Battle.net keeps its files in another way.
+static bool tankIn(const wstring& dir, UnrealFound& f) {
+    if (!exists(dir + L"\\Overwatch.exe") || !exists(dir + L"\\data\\data.000.000")) return false;
+    f = UnrealFound();
+    f.dir = dir;
+    f.paks = L"data";
+    f.host = f.exe = L"Overwatch.exe";
+    f.name = L"Overwatch";
+    f.tank = true;
+    return true;
+}
+static bool pubgIn(const wstring& dir, UnrealFound& f) {
+    if (!exists(dir + L"\\TslGame\\Binaries\\Win64\\TslGame.exe") || !exists(dir + L"\\TslGame\\Content\\Paks\\pakchunk0-WindowsNoEditor.pak")) return false;
+    f = UnrealFound();
+    f.dir = dir;
+    f.paks = L"TslGame\\Content\\Paks";
+    f.exe = L"TslGame\\Binaries\\Win64\\TslGame.exe";
+    f.host = L"TslGame.exe";
+    f.name = L"PUBG";
+    f.pubg = true;
+    return true;
+}
+static bool frostIn(const wstring& dir, UnrealFound& f) {
+    if (!exists(dir + L"\\bfv.exe") || !exists(dir + L"\\Data\\Win32\\installation")) return false;
+    f = UnrealFound();
+    f.dir = dir;
+    f.paks = L"Data\\Win32\\installation";
+    f.host = f.exe = L"bfv.exe";
+    f.name = L"Battlefield V";
+    f.frost = true;
+    return true;
+}
+static bool stingrayIn(const wstring& dir, UnrealFound& f) {
+    if (!exists(dir + L"\\bin\\helldivers2.exe") || !exists(dir + L"\\data\\bundles.nxa")) return false;
+    f = UnrealFound();
+    f.dir = dir;
+    f.paks = L"data";
+    f.host = L"helldivers2.exe";
+    f.exe = L"bin\\" + f.host;
+    f.name = L"Helldivers 2";
+    f.stingray = true;
+    return true;
+}
+static bool nierIn(const wstring& dir, UnrealFound& f) {
+    if (!exists(dir + L"\\NieRAutomata.exe") || !exists(dir + L"\\data\\data000.cpk")) return false;
+    f = UnrealFound();
+    f.dir = dir;
+    f.paks = L"data";
+    f.host = f.exe = L"NieRAutomata.exe";
+    f.name = L"NieR:Automata";
+    f.nier = true;
     return true;
 }
 // Unreal Engine 3 in DirectX 9: <project>\CookedPC...\*ShaderCache-PC-D3D-SM3.* and an exe in Binaries that loads d3d9.dll.
@@ -3783,10 +4083,21 @@ static bool simsIn(const wstring& dir, UnrealFound& f) {
 }
 // CacheSmith, the public version (built with -DCACHESMITH by dev/cachesmith.py): Unity, RE Engine and Unreal 4/5 for now,
 // Fortnite and DirectX 9 games, without the recorder. No other game of Unreal 6 has been seen.
-static bool engineIn(const wstring& dir, UnrealFound& f) {
-    if (riotIn(dir, f) || redIn(dir, f) || reIn(dir, f) || keenIn(dir, f)) return true;
+// Those told by the files of their engine, in the very folder of the game.
+static bool knownIn(const wstring& dir, UnrealFound& f) {
+    // Not yet here: Path of Exile 2 (paused), Battlefield V (waits for more Frostbite games) and NieR:Automata (Steam version unchecked).
+    if (riotIn(dir, f) || tankIn(dir, f) || pubgIn(dir, f) || stingrayIn(dir, f) || redIn(dir, f) || messiahIn(dir, f) || reIn(dir, f) || keenIn(dir, f)) return true;
     if (unrealIn(dir, f)) return f.paks.compare(0, 13, L"FortniteGame\\") == 0 || f.major < 6;
-    return unityIn(dir, f) || nineIn(dir, f) || sourceIn(dir, f) || rageIn(dir, f) || xnaIn(dir, f) || anyNine(dir, f);
+    return unityIn(dir, f) || nineIn(dir, f) || sourceIn(dir, f) || rageIn(dir, f) || xnaIn(dir, f);
+}
+// Any other of DirectX 9 is looked for by its exe, in the folders inside too: with one for many games (D:\Games), that found
+// the exe of one of them and took all of it for a game.
+static bool engineIn(const wstring& dir, UnrealFound& f) {
+    if (knownIn(dir, f)) return true;
+    if (!anyNine(dir, f)) return false;
+    UnrealFound g;
+    if (f.exe.find(L'\\') != wstring::npos) for (const wstring& sub : subfolders(dir)) if (knownIn(sub, g)) return false;
+    return true;
 }
 
 // The entry for that game in `games`, adding it at the end if it is new. Null if there is no room.
@@ -3830,12 +4141,12 @@ static Game* unrealGame(const UnrealFound& f) {
     }
     g.paks = keep(f.paks);
     g.host = keep(f.host);
-    if (f.red || f.re || f.keen || f.riot || f.nine || f.source || f.rage || f.unity9 || f.xna || f.any) {
+    if (f.poe2 || f.red || f.messiah || f.re || f.keen || f.riot || f.nier || f.tank || f.pubg || f.frost || f.stingray || f.nine || f.source || f.rage || f.unity9 || f.xna || f.any) {
         g.nine = f.nine || f.source || f.rage || f.unity9 || f.xna || f.any;
         g.bin = f.bin.empty() ? nullptr : keep(f.bin);
         g.newer = f.newer.empty() ? nullptr : keep(f.newer);
-        g.engine = f.any ? keep(f.engine) : f.xna ? L"XNA" : f.unity9 ? L"Unity 5" : f.rage ? L"RAGE" : f.source ? L"Source" : f.nine ? L"Unreal Engine 3" : f.keen ? L"Keen" : f.riot ? L"Riot" : f.re ? L"RE" : L"RED 4";
-        if (f.riot) g.api = 11;
+        g.engine = f.any ? keep(f.engine) : f.xna ? L"XNA" : f.unity9 ? L"Unity 5" : f.rage ? L"RAGE" : f.source ? L"Source" : f.nine ? L"Unreal Engine 3" : f.keen ? L"Keen" : f.nier ? L"PlatinumGames" : f.tank ? L"Tank" : f.pubg ? L"TslGame" : f.frost ? L"Frostbite" : f.stingray ? L"Stingray" : f.riot ? L"Riot" : f.poe2 ? L"PoE2" : f.re ? L"RE" : f.messiah ? L"Messiah" : L"RED 4";
+        if (f.riot || f.nier || f.tank || f.pubg) g.api = 11;
         GAMES++;
         return &g;
     }
@@ -4014,14 +4325,14 @@ static const COLORREF cardColor = RGB(27, 32, 41), lineColor = RGB(40, 46, 58), 
 // For a Steam game whose exe has no icon (Resident Evil 7 without ray tracing): the picture Steam keeps for its library,
 // read from Steam's own cache (appcache\librarycache), as a square of n pixels: the middle of the tall cover, else of the
 // header. Null if there is none. Read only; decoded with Windows' WIC.
-static HICON steamPicture(const Game& m, int n) {
+static HICON steamPicture(const wstring& dir, int n) {
     std::vector<wstring> commons = steamFolders();
     if (commons.empty()) return nullptr;
     const wstring root = commons[0].substr(0, commons[0].size() - wcslen(L"\\steamapps\\common"));
-    const wstring folder = m.dir.substr(m.dir.find_last_of(L'\\') + 1);
+    const wstring folder = dir.substr(dir.find_last_of(L'\\') + 1);
     wstring app;
     for (const wstring& common : commons) {
-        if (_wcsnicmp(m.dir.c_str(), (common + L"\\").c_str(), common.size() + 1)) continue;
+        if (_wcsnicmp(dir.c_str(), (common + L"\\").c_str(), common.size() + 1)) continue;
         const wstring apps = common.substr(0, common.find_last_of(L'\\'));
         WIN32_FIND_DATAW fd;
         HANDLE h = FindFirstFileW((apps + L"\\appmanifest_*.acf").c_str(), &fd);
@@ -4096,7 +4407,7 @@ static HICON gameIcon(const Game& m) {
         icon[i] = nullptr;
         UINT id;
         if (PrivateExtractIconsW(exe.c_str(), 0, S(66), S(66), &icon[i], &id, 1, 0) != 1) icon[i] = nullptr;
-        if (!icon[i]) icon[i] = steamPicture(m, S(66));  // the exe has none
+        if (!icon[i]) icon[i] = steamPicture(m.dir, S(66));  // the exe has none
         from[i] = exe;
     }
     return icon[i];
@@ -4143,8 +4454,9 @@ static void paintCard(HDC dc, Game& m, int row) {
     wstring status = m.tested ? L"Not compiled" : L"Not compiled (experimental: not tested yet)";
     // Each version of DirectX keeps its own cache: a reminder while nothing is compiled.
     if (m.paks && m.engine && !only12(m) && !only11(m)) status = L"Not compiled \x00B7 pick the DirectX version the game is set to use";
+    if (notOpened(m, m.api)) status = m.api == 11 ? L"Open the game once in DirectX 11 before compiling" : L"Open the game once in DirectX 12 before compiling";
     if (isFortnite(m)) status = m.mode == 1 ? L"Not compiled" : L"Not compiled \x00B7 Normal mode is experimental";
-    if (has && s.phase == IDLE && cacheBytes[&m - games] > 0) {
+    if (has && s.phase == IDLE && cacheBytes[&m - games] > 0 && !notOpened(m, m.api)) {
         wchar_t mb[48];
         swprintf(mb, 48, L"%.0f MB", cacheBytes[&m - games] / 1048576.0);
         status = L"Not compiled here \x00B7 the driver already keeps " + wstring(mb) + L" of its shaders";
@@ -4162,7 +4474,7 @@ static void paintCard(HDC dc, Game& m, int row) {
         color = blue;
         frac = s.total ? (double)s.step / s.total : 0;
     } else if (s.phase == COMPARING) {
-        status = s.total ? L"Looking for the game's shaders in the cache" : L"Comparing the recording with the plan";
+        status = !s.message.compare(0, 8, L"Finding ") ? s.message : s.total ? L"Looking for the game's shaders in the cache" : L"Comparing the recording with the plan";
         color = blue;
         frac = s.total ? (double)s.step / s.total : 0;
     } else if (s.phase == PLANNED) {
@@ -4183,7 +4495,7 @@ static void paintCard(HDC dc, Game& m, int row) {
         color = blue;
         frac = s.total ? (double)s.step / s.total : 0;
     } else if (stale) {
-        status = m.outdated == 1 ? L"Game updated: recompile needed" : m.outdated == 2 ? L"NVIDIA driver updated: recompile needed" : L"Its shader cache was deleted: recompile needed";
+        status = m.outdated == 1 ? L"Game updated: recompile needed" : m.outdated == 2 ? L"NVIDIA driver updated: recompile needed" : m.outdated == 4 ? L"Epic's overlay was turned on or off: recompile needed" : L"Its shader cache was deleted: recompile needed";
         color = amber;
     } else if (s.phase == DONE) {
         status = s.errors ? L"Completed with errors" : L"Compiled";
@@ -4288,6 +4600,10 @@ static void setGame(HWND owner, Game& m, const wstring& dir) {
     if (changed) loadResult(m);
     saveGames();
     fit(owner);
+    if (changed && notOpened(m, 11) && notOpened(m, 12))  // with one of them ready, the card says it if the other is picked
+        MessageBoxW(owner, (L"Before compiling " + wstring(m.name) + L", open it at least once, up to its main menu, and close it.\n\n"
+                            L"It keeps its shaders packed, and only leaves them where CacheSmith can read them when it starts. DirectX 11 and DirectX 12 are apart: "
+                            L"open it in the one you play with.\n\nAfter an update of the game, open it once again and recompile.").c_str(), L"CacheSmith", MB_ICONINFORMATION);
 }
 
 static void addGame(HWND owner) {
@@ -4314,7 +4630,13 @@ static void addGame(HWND owner) {
         UnrealFound f;
         bool ok = engineIn(picked, f);
         wstring up = picked;
-        for (int i = 0; i < 4 && !ok && up.find_last_of(L'\\') != wstring::npos && up.size() > 3; i++) ok = engineIn(up = up.substr(0, up.find_last_of(L'\\')), f);
+        for (int i = 0; i < 4 && !ok && up.find_last_of(L'\\') != wstring::npos && up.size() > 3; i++) {
+            up = up.substr(0, up.find_last_of(L'\\'));
+            const wstring rest = picked.substr(up.size() + 1), first = rest.substr(0, rest.find(L'\\')) + L"\\";
+            const bool here = knownIn(up, f) || (!i && anyNine(up, f));
+            // What was found above has to be of the folder picked, and not another game that is beside it
+            ok = here && (!(f.rage || f.any) || f.exe.find(L'\\') == wstring::npos || !_wcsnicmp(f.exe.c_str(), first.c_str(), first.size()));
+        }
         std::vector<wstring> inside = subfolders(picked);
         int many = 0;
         for (size_t i = 0; i < inside.size() && !ok && many < 2; i++) { UnrealFound g; if (engineIn(inside[i], g)) { f = g; many++; } }
@@ -4390,12 +4712,10 @@ static wstring mainExe(const wstring& dir) {
 }
 
 // A small icon for a menu: 32-bit, premultiplied alpha. Null if the exe has none.
-static HBITMAP menuIcon(const wstring& exe) {
-    if (exe.empty()) return nullptr;
+static HBITMAP menuIcon(const wstring& exe, HICON icon = nullptr) {
     const int n = S(16);
-    HICON icon = nullptr;
     UINT id = 0;
-    if (PrivateExtractIconsW(exe.c_str(), 0, n, n, &icon, &id, 1, 0) != 1 || !icon) return nullptr;
+    if (!icon && (exe.empty() || PrivateExtractIconsW(exe.c_str(), 0, n, n, &icon, &id, 1, 0) != 1 || !icon)) return nullptr;
     ICONINFO ii = {};
     GetIconInfo(icon, &ii);
     BITMAPINFO bi = {};
@@ -4423,8 +4743,16 @@ static HBITMAP menuIcon(const wstring& exe) {
     return out;
 }
 
+// From the biggest exe, else from the one that draws (PUBG's is deeper than mainExe looks), else Steam's picture.
+static HBITMAP entryIcon(const LibEntry& e) {
+    HBITMAP b = menuIcon(e.exe);
+    if (!b && !e.f.dir.empty()) b = menuIcon(e.f.dir + L"\\" + e.f.exe);
+    if (!b) if (HICON picture = steamPicture(e.dir, S(16))) b = menuIcon(L"", picture);
+    return b;
+}
+
 static wstring engineLabel(const UnrealFound& f) {
-    return f.sims ? L"DirectX 11" : f.xna ? L"XNA (DirectX 9)" : f.red ? L"REDengine" : f.re ? L"RE Engine" : f.keen ? L"Vulkan" : f.nine ? L"Unreal Engine 3 (DirectX 9)" : f.source ? L"Source (DirectX 9)"
+    return f.sims ? L"DirectX 11" : f.xna ? L"XNA (DirectX 9)" : f.poe2 ? L"DirectX 12" : f.tank || f.pubg || f.riot || f.nier ? L"DirectX 11" : f.messiah ? L"DirectX 11 and 12" : f.red ? L"REDengine" : f.frost ? L"Frostbite" : f.stingray ? L"Stingray" : f.re ? L"RE Engine" : f.keen ? L"Vulkan" : f.nine ? L"Unreal Engine 3 (DirectX 9)" : f.source ? L"Source (DirectX 9)"
          : f.unity9 ? L"Unity (DirectX 9)" : f.rage ? L"RAGE (DirectX 9)" : f.unity ? L"Unity" : f.major == 4 || f.major == 5 ? L"Unreal Engine " + std::to_wstring(f.major) + L"." + std::to_wstring(f.minor)
          : L"Unreal Engine";
 }
@@ -4636,13 +4964,64 @@ static std::vector<LibGroup> findLibrary() {
         }
     }
 
+    // Riot Client: %ProgramData%\\Riot Games\\Metadata\\<game>\\<game>.product_settings.yaml says where each game is; and as a
+    // backup, "associated_client" in RiotClientInstalls.json, whose names are the folders. Nothing of the account is read.
+    LibGroup riots;
+    riots.name = L"Riot Client";
+    {
+        wchar_t data[MAX_PATH] = L"";
+        GetEnvironmentVariableW(L"ProgramData", data, MAX_PATH);
+        const wstring base = wstring(data) + L"\\Riot Games";
+        const std::string installs = readText(base + L"\\RiotClientInstalls.json");
+        auto path = [](const std::string& t) {
+            wstring w = wide(t);
+            for (wchar_t& c : w) if (c == L'/') c = L'\\';
+            while (!w.empty() && w.back() == L'\\') w.pop_back();
+            return w;
+        };
+        for (const char* key : {"rc_live", "rc_default"}) if (riots.exe.empty()) riots.exe = path(jsonValue(installs, key));
+        auto addRiot = [&](const wstring& dir, wstring name) {
+            if (dir.empty() || !exists(dir) || !seen.insert(lower(dir)).second) return;
+            LibEntry e;
+            e.dir = dir;
+            e.name = name.empty() ? dir.substr(dir.find_last_of(L'\\') + 1) : name;
+            e.exe = mainExe(dir);
+            classify(e, known);
+            riots.list.push_back(e);
+        };
+        auto setting = [](const std::string& t, const std::string& key) {  // key: "value", at the beginning of a line
+            const std::string all = "\n" + t;
+            size_t at = all.find("\n" + key + ":");
+            if (at == std::string::npos) return std::string();
+            at += key.size() + 2;
+            std::string v = all.substr(at, all.find_first_of("\r\n", at) - at);
+            while (!v.empty() && (v[0] == ' ' || v[0] == '"')) v.erase(0, 1);
+            while (!v.empty() && (v.back() == ' ' || v.back() == '"')) v.pop_back();
+            return v;
+        };
+        for (const wstring& product : subfolders(base + L"\\Metadata")) {
+            const std::string t = readText(product + L"\\" + product.substr(product.find_last_of(L'\\') + 1) + L".product_settings.yaml");
+            wstring name = wide(setting(t, "shortcut_name"));
+            if (name.size() > 4 && !_wcsicmp(name.c_str() + name.size() - 4, L".lnk")) name.resize(name.size() - 4); else name.clear();
+            addRiot(path(setting(t, "product_install_full_path")), name);
+        }
+        size_t at = installs.find("\"associated_client\"");
+        if (at != std::string::npos && (at = installs.find('{', at)) != std::string::npos)
+            for (const size_t end = std::min(installs.find('}', at), installs.size()); at < end;) {
+                const size_t a = installs.find('"', at), b = a < end ? installs.find('"', a + 1) : end, c = b < end ? installs.find('"', b + 1) : end, d = c < end ? installs.find('"', c + 1) : end;
+                if (d >= end) break;
+                addRiot(path(installs.substr(a + 1, b - a - 1)), L"");
+                at = d + 1;
+            }
+    }
+
     // Games the person added from other folders.
     LibGroup other;
     other.name = L"Other folders";
     for (const Game& m : AllGames()) {
         if (!added(m)) continue;
         bool listed = false;
-        for (LibGroup* g : {&steam, &epic, &hoyo, &silver}) for (const LibEntry& e : g->list) listed |= e.have && (e.known >= 0 ? &games[e.known] == &m : !_wcsicmp(e.f.dir.c_str(), m.dir.c_str()));
+        for (LibGroup* g : {&steam, &epic, &hoyo, &silver, &riots}) for (const LibEntry& e : g->list) listed |= e.have && (e.known >= 0 ? &games[e.known] == &m : !_wcsicmp(e.f.dir.c_str(), m.dir.c_str()));
         if (listed) continue;
         LibEntry e;
         e.name = m.name;
@@ -4652,7 +5031,7 @@ static std::vector<LibGroup> findLibrary() {
         other.list.push_back(e);
     }
 
-    for (LibGroup* g : {&steam, &epic, &hoyo, &silver, &other}) {
+    for (LibGroup* g : {&steam, &epic, &hoyo, &silver, &riots, &other}) {
         if (g->list.empty()) continue;
         std::sort(g->list.begin(), g->list.end(), [&](const LibEntry& a, const LibEntry& b) { return lower(a.name) < lower(b.name); });
         out.push_back(std::move(*g));
@@ -4667,10 +5046,10 @@ static void openLibrary(HWND owner) {
     HMENU menu = CreatePopupMenu();
     std::vector<HBITMAP> icons;
     std::vector<const LibEntry*> picks;  // by menu id - 1000
-    auto withIcon = [&](UINT id, const wstring& exe, bool header) {
+    auto withIcon = [&](UINT id, HBITMAP picture, bool header) {
         MENUITEMINFOW mi = {sizeof mi};
         mi.fMask = MIIM_BITMAP | (header ? MIIM_STATE : 0);
-        mi.hbmpItem = menuIcon(exe);
+        mi.hbmpItem = picture;
         mi.fState = MFS_DEFAULT;  // bold: the launcher's name
         if (mi.hbmpItem) icons.push_back(mi.hbmpItem);
         if (mi.hbmpItem || header) SetMenuItemInfoW(menu, id, FALSE, &mi);
@@ -4681,7 +5060,7 @@ static void openLibrary(HWND owner) {
     for (const LibGroup& g : groups) {
         if (header != 900) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, header, escape(g.name).c_str());
-        withIcon(header, exists(g.exe) ? g.exe : L"", true);
+        withIcon(header, exists(g.exe) ? menuIcon(g.exe) : nullptr, true);
         header++;
         for (const LibEntry& e : g.list) {
             wstring label = L"      " + escape(e.name);
@@ -4693,7 +5072,7 @@ static void openLibrary(HWND owner) {
             const UINT id = 1000 + (UINT)picks.size();
             picks.push_back(&e);
             AppendMenuW(menu, MF_STRING | (e.ok && !e.have ? 0 : MF_GRAYED), id, label.c_str());
-            withIcon(id, e.exe, false);
+            withIcon(id, entryIcon(e), false);
         }
     }
     if (groups.empty()) AppendMenuW(menu, MF_STRING | MF_GRAYED, 1, L"No installed games found");
@@ -4753,6 +5132,7 @@ static void apiMenu(HWND owner, Game& m, int row) {
     if ((m.paks || plainUnity(m)) && (pick == 1 || pick == 2) && !busy && m.api != api) setApi(m, api);
 }
 
+
 static void gameMenu(HWND owner, Game& m, int row) {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, 1, L"Open game folder");
@@ -4763,17 +5143,17 @@ static void gameMenu(HWND owner, Game& m, int row) {
     if (false) {
         UINT off = busy || !added(m) || m.blocked ? MF_GRAYED : 0;
         AppendMenuW(menu, MF_STRING | off, 4, L"Analyze only");
-        UINT off12 = m.api == 11 ? MF_GRAYED : off, record = isFortnite(m) ? MF_GRAYED : off12;  // the recorder is a d3d12.dll, and never for Fortnite: it has anti-cheat
-        if (m.engine && !isRed(m) && !isRe(m) && !isKeen(m) && !isRiot(m) && !isDx9(m)) AppendMenuW(menu, MF_STRING | off12 | (exists(listOnlyPath(m)) ? MF_CHECKED : 0), 14, L"Only the game's own list (small cache)");
+        UINT off12 = m.api == 11 ? MF_GRAYED : off, record = isFortnite(m) || isPoe2(m) || isMessiah(m) ? MF_GRAYED : off12;  // the recorder is a d3d12.dll, and never for Fortnite: it has anti-cheat
+        if (m.engine && !isPoe2(m) && !ownList(m) && !isRe(m) && !isKeen(m) && !isOwn11(m) && !isDx9(m)) AppendMenuW(menu, MF_STRING | off12 | (exists(listOnlyPath(m)) ? MF_CHECKED : 0), 14, L"Only the game's own list (small cache)");
         if (isFortnite(m)) AppendMenuW(menu, MF_STRING | off, 17, L"AES keys...");
         if (isFortnite(m)) AppendMenuW(menu, MF_STRING | (busy ? MF_GRAYED : 0) | (exists(noSearchPath(m)) ? 0 : MF_CHECKED), 18, L"Search every file for shaders (experimental)");
         if (hasOlder(m)) AppendMenuW(menu, MF_STRING | off12 | (exists(olderPath(m)) ? MF_CHECKED : 0), 16, L"Compile everything, older versions too (much slower)");
-        if (!isRed(m) && exists(results + L"\\rays.bin")) AppendMenuW(menu, MF_STRING | off12 | (exists(noRaysPath(m)) ? 0 : MF_CHECKED), 13, L"Compile ray tracing too");
+        if ((!ownList(m) || isFrost(m)) && exists(results + L"\\rays.bin")) AppendMenuW(menu, MF_STRING | off12 | (exists(noRaysPath(m)) ? 0 : MF_CHECKED), 13, L"Compile ray tracing too");
         if (added(m) && isRecorder(recorderPath(m))) AppendMenuW(menu, MF_STRING | off, 5, L"Remove recorder");  // only to take away one put there by CacheSmith
-        if (!isRed(m) && !isRe(m) && !isKeen(m) && !isDx9(m)) AppendMenuW(menu, MF_STRING | off12, 7, L"Check cache match...");
+        if (!isPoe2(m) && !ownList(m) && !isRe(m) && !isKeen(m) && !isDx9(m)) AppendMenuW(menu, MF_STRING | off12, 7, L"Check cache match...");
         AppendMenuW(menu, MF_STRING | (exists(statePath(m)) ? off : MF_GRAYED), 8, L"Check after playing");
-        if (!isRed(m) && !isKeen(m) && !isDx9(m)) AppendMenuW(menu, MF_STRING | (exists(statePath(m)) || isRe(m) ? off12 : MF_GRAYED), 9, L"Learn from the game's cache...");
-        if (m.engine && !isRed(m) && !isKeen(m) && !isRiot(m) && !isDx9(m) && unreal::raysKnown(rulesOf(m)) && !only11(m)) AppendMenuW(menu, MF_STRING | (exists(statePath(m)) ? off12 : MF_GRAYED), 15, L"Learn its ray tracing...");
+        if (!isPoe2(m) && !ownList(m) && !isKeen(m) && !isDx9(m)) AppendMenuW(menu, MF_STRING | (exists(statePath(m)) || isRe(m) ? off12 : MF_GRAYED), 9, L"Learn from the game's cache...");
+        if (m.engine && !isPoe2(m) && !ownList(m) && !isKeen(m) && !isOwn11(m) && !isDx9(m) && unreal::raysKnown(rulesOf(m)) && !only11(m)) AppendMenuW(menu, MF_STRING | (exists(statePath(m)) ? off12 : MF_GRAYED), 15, L"Learn its ray tracing...");
     }
     const bool on9 = isDx9(m) && added(m) && dxvkIn(m) == OURS;
     if (isDx9(m)) {
@@ -5020,12 +5400,22 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_CHOOSE: choose(h, *(Choice*)l); return 0;
     case WM_OFFER:
         if ((unsigned)l == OVERLAY) {
-            if (w < (WPARAM)GAMES)
-                MessageBoxW(h, (wstring(games[w].name) + L" did not use what CacheSmith compiled. The overlay of Epic Online Services is on, and it may be why: with it, the game asks for its shaders in another way.\n\n"
-                                L"To try without it, close the game and run this in PowerShell:\n\nRename-ItemProperty \"HKCU:\\SOFTWARE\\Epic Games\\EOS\" OverlayPath OverlayPath_off\n\n"
-                                L"To turn it on again:\n\nRename-ItemProperty \"HKCU:\\SOFTWARE\\Epic Games\\EOS\" OverlayPath_off OverlayPath\n\n"
-                                L"It affects every game that uses that overlay. No need to recompile. (Ctrl+C copies this text.)").c_str(),
-                            L"CacheSmith", MB_OK | MB_ICONINFORMATION);
+            if (w >= (WPARAM)GAMES) return 0;
+            Game& m = games[w];
+            const wstring why = wstring(m.name) + L" did not use what CacheSmith compiled. The overlay of Epic Online Services is on, and it may be why: with it, the game asks for its shaders in another way.\n\n";
+            if (!busy && added(m) && !overlayGame(m)) {  // compiled as without it
+                if (MessageBoxW(h, (why + L"CacheSmith can compile them that way. Close the game first.\n\nRecompile now for the game with the overlay?").c_str(), L"CacheSmith", MB_YESNO | MB_ICONQUESTION) != IDYES) return 0;
+                worker12::Spec s = savedMatch(m);
+                s.first |= 2048;
+                bool saved = false;
+                if (FILE* f = _wfopen(matchPath(m).c_str(), L"wb")) { saved = fputs(s.text().c_str(), f) >= 0; saved = !fclose(f) && saved; }
+                if (saved) startJob(m, COMPILE);
+                return 0;
+            }
+            MessageBoxW(h, (why + L"To try without it, close the game and run this in PowerShell:\n\nRename-ItemProperty \"HKCU:\\SOFTWARE\\Epic Games\\EOS\" OverlayPath OverlayPath_off\n\n"
+                            L"To turn it on again:\n\nRename-ItemProperty \"HKCU:\\SOFTWARE\\Epic Games\\EOS\" OverlayPath_off OverlayPath\n\n"
+                            L"It affects every game that uses that overlay. Recompile afterwards. (Ctrl+C copies this text.)").c_str(),
+                        L"CacheSmith", MB_OK | MB_ICONINFORMATION);
             return 0;
         }
         if (false &&
@@ -5042,6 +5432,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     _setmaxstdio(8192);  // each thread opens the game's files on its own, and some games have hundreds
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argc >= 4 && !wcscmp(argv[1], L"--frames")) return stutter::run(argv[2], argv[3]);  // as administrator
     if (argc >= 5 && !wcscmp(argv[1], L"--replay11")) {  // --replay11 <recording> <levels> <pack> [<pack>...]
         SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
         std::vector<std::wstring> packs;
@@ -5067,6 +5458,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         const bool given = argc > 4 && spec.parse(std::string(argv[4], argv[4] + wcslen(argv[4])).c_str());
         unrealrays::Match match;
         const bool learned = argc > 5 && match.parse(std::string(argv[5], argv[5] + wcslen(argv[5])).c_str());
+        { worker12::Job job; if (job.open(argv[2]) && job.rules == frostbite::OURS) return frostrays::run(argv[2], (unsigned)_wtoi(argv[3])); }
         return unrealrays::run(argv[2], (unsigned)_wtoi(argv[3]), given ? &spec : nullptr, nullptr, learned ? &match : nullptr);
     }
     if (argc >= 6 && !wcscmp(argv[1], L"--tryrays12")) {
@@ -5170,6 +5562,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
             if (FAILED(set(window, 20, &dark, sizeof dark))) set(window, 19, &dark, sizeof dark);  // DWMWA_USE_IMMERSIVE_DARK_MODE (19 before 20H1)
     }
     for (Game& m : AllGames()) if (exists(lentPath(m)) && !gameRunning(m)) giveBack(m);  // this app was closed while compiling
+    for (Game& m : AllGames()) if (exists(windowsPath(m)) && !gameRunning(m)) d3ds::repair(windowsCache(m).exe);
     refreshCaches();
     layout(window, 0);
     ShowWindow(window, SW_SHOW);

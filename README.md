@@ -44,8 +44,8 @@ CacheSmith reads the game's `.pak` and IoStore (`.utoc`/`.ucas`) files, takes it
 
 - **Encrypted games:** CacheSmith asks for the game's AES key and tries it on every file. It ships no keys and does not look for them; you type your own.
 - Some games need their shaders asked for in a particular way (for example, with an upscaler started first). The settings found for the tested games come built in.
-- If the **Epic Online Services overlay** changes the keys the driver uses (seen in The Outlast Trials), *Check after playing* explains how to test without it.
-- Tested with Stellar Blade, Lords of the Fallen, WUCHANG: Fallen Feathers, Phantom Blade Zero, Wuthering Waves (with ray tracing), Neverness to Everness, Silver Palace (with ray tracing), Black Myth: Wukong (with ray tracing), Beast of Reincarnation, The First Descendant and The Outlast Trials (DirectX 11 only for now).
+- If the **Epic Online Services overlay** changes the keys the driver uses (seen in The Outlast Trials), CacheSmith takes it into account, and asks you to recompile if you turn the overlay on or off.
+- Tested with Stellar Blade, Lords of the Fallen, WUCHANG: Fallen Feathers, Phantom Blade Zero, Wuthering Waves (with ray tracing), Neverness to Everness, Silver Palace (with ray tracing), Black Myth: Wukong (with ray tracing), Beast of Reincarnation, The First Descendant and The Outlast Trials (DirectX 11 and 12).
 - **Fortnite (experimental):** the card has its modes, *Normal* and *Performance*, both in DirectX 12, each with its own result. Set the game to the same mode **before** compiling. It works without keys; some small packages are locked, and *AES keys...* in the `···` menu takes the ones you have. Every package and every loose file of the game's folder is looked at: `plan.txt` says how many, and `not_read.txt` lists each one that could not be read. What the game downloads while you play is not included: the game compiles that itself when it arrives. Nothing is put in the game's folder. Fortnite has Easy Anti-Cheat: close it before compiling.
 - Compiling reads the game's files only: nothing is installed in its folder.
 

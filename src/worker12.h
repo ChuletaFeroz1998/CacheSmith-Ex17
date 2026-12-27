@@ -13,8 +13,12 @@
 #include <random>
 #include <thread>
 #include "lanes.h"
+#include "poe2_plan.h"
 #include "re_plan.h"
 #include "red_plan.h"
+#include "messiah_plan.h"
+#include "frost_plan.h"
+#include "stingray_plan.h"
 #include "unity_plan.h"
 #include "unreal_plan.h"
 #include "worker.h"
@@ -31,11 +35,14 @@ struct Job {
     std::vector<fs::path> paks;
     std::vector<PlanShader> shaders;
     std::vector<PlanItem> items;
+    struct Own { std::vector<uint8_t> cbs; std::vector<uint32_t> res; };
+    std::vector<poe2::Form> forms;
+    std::vector<Own> own;  // Path of Exile 2: what each shader uses, by register
     uint32_t known = 0, rules = 0;
     bool kuro = false;
     aes::Key key;
     // <game>\<project>\Content\Paks\x.pak -> <game>
-    fs::path game() const { return rules == reengine::RULES && paks.size() > 1 ? paks[1].parent_path() : paks.empty() ? fs::path() : paks[0].parent_path().parent_path().parent_path().parent_path(); }
+    fs::path game() const { return rules == poe2::RULES && !paks.empty() ? paks.back().parent_path() : (rules == reengine::RULES || rules == frostbite::OURS || rules == stingray::OURS) && paks.size() > 1 ? paks[1].parent_path() : paks.empty() ? fs::path() : paks[0].parent_path().parent_path().parent_path().parent_path(); }
     bool open(const wchar_t* path) {
         std::vector<uint8_t> d;
         if (!worker::readFile(path, d)) return false;
@@ -59,11 +66,29 @@ struct Job {
             for (uint32_t i = 0; i < h.items; i++) {
                 items.push_back(r.get<PlanItem>());
                 for (uint32_t s : items.back().s) if (s != NOTHING && s >= h.shaders) return false;
-                for (uint32_t s : items.back().spare) if (s != NOTHING && s >= h.shaders) return false;
+                if (h.rules == poe2::RULES) { }  // there it is the root signature
+                else for (uint32_t s : items.back().spare) if (s != NOTHING && s >= h.shaders) return false;
                 if (items.back().s[front(items.back())] == NOTHING) return false;
             }
             known = h.known;
             rules = h.rules;
+            if (rules == poe2::RULES) {
+                std::vector<uint8_t> e;
+                if (!worker::readFile((fs::path(path).parent_path() / L"poe2_shaders.bin").c_str(), e)) return false;
+                Reader q(e.data(), e.size());
+                for (uint32_t i = 0; i < h.shaders; i++) {
+                    Own o;
+                    o.cbs.resize(q.get<uint8_t>());
+                    o.res.resize(q.get<uint8_t>());
+                    for (auto& x : o.cbs) x = q.get<uint8_t>();
+                    for (auto& x : o.res) x = q.get<uint32_t>();
+                    own.push_back(o);
+                }
+                std::vector<uint8_t> l;
+                if (!worker::readFile((fs::path(path).parent_path() / L"poe2_layouts.txt").c_str(), l)) return false;
+                for (size_t a = 0, b; a < l.size(); a = b + 1) { b = a; while (b < l.size() && l[b] != '\n') b++; forms.push_back(poe2::readForm(std::string(l.begin() + a, l.begin() + b).c_str())); }
+                for (const PlanItem& x : items) if (x.spare[0] >= forms.size()) return false;
+            }
             return known <= h.items;
         } catch (std::exception&) { return false; }
     }
@@ -162,6 +187,9 @@ struct Spec {
     // 128 = that overlay's own library loaded, from where Windows says it is, without starting it;
     // 256 = the game's own Epic Online Services SDK started (EOS_Initialize + EOS_Platform_Create, with made-up ids, never the
     // game's), before DirectX, which is when the overlay puts in its hooks (Epic's documentation); its log goes to eos_log.txt.
+    // 512 = one graphics pipeline that draws a texture, like the one that overlay creates on the game's device just before the
+    // game's own (seen in a recording of Ready or Not), with shaders of ours; 1024 = the same with the overlay's, read from the
+    // copy Windows says is installed, only to compare; 2048 = only the root signature of that pipeline.
     unsigned first = 0;
     static const int COUNT = 13, OLD = 12;  // OLD: without `first`, as saved by earlier versions
     unsigned* at(int i) { unsigned* p[COUNT] = {&runtime, &level, &atomics, &code, &srv, &samplers, &uav, &fixed, &data, &open, &extra, &aftermath, &first}; return p[i]; }
@@ -324,6 +352,7 @@ struct Gpu {
         if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &o, sizeof o))) tier = o.ResourceBindingTier;
         D3D12_FEATURE_DATA_D3D12_OPTIONS7 m7 = {};
         if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &m7, sizeof m7))) mesh = m7.MeshShaderTier >= D3D12_MESH_SHADER_TIER_1;
+        if (rules == poe2::RULES) return 0;  // nothing of NVIDIA's: seen with a separate program
         nvapi.open();
         if (spec.atomics) nvapi.askAtomics(dev);
         nvapi.device(dev, spec.extra & 0x20000, (spec.extra & 0x80000 ? 1 : 0) | (spec.extra & 0x40000 ? 4 : 0));
@@ -470,7 +499,78 @@ struct Gpu {
             return;  // the context stays until the process ends
         }
     }
+    // What Epic's overlay leaves on the device before the game's first pipeline: the description is the one in the recording.
+    void overlayPipeline(unsigned how) {
+        D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
+        D3D12_ROOT_PARAMETER table = {};
+        table.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        table.DescriptorTable = {1, &range};
+        table.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_STATIC_SAMPLER_DESC sampler = {};
+        sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+        sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+        sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+        sampler.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+        sampler.MaxLOD = D3D12_FLOAT32_MAX;
+        sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC d = {};
+        d.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
+        d.Desc_1_0 = {1, &table, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+        Com<ID3DBlob> blob, error, vs, ps;
+        Com<ID3D12RootSignature> r;
+        wanted++;
+        if (FAILED(serialize(&d, blob.out(), error.out())) ||
+            FAILED(dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature), (void**)r.out()))) return;
+        preluded++;
+        r->AddRef();  // stays, as the overlay's
+        if (how == 2048) return;
+        wanted++;
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC g = {};
+        std::vector<uint8_t> file;
+        if (how == 1024) {
+            wchar_t folder[1024] = L"";
+            for (HKEY root : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) for (const wchar_t* name : {L"OverlayPath", L"OverlayPath_off"}) {
+                DWORD size = sizeof folder;
+                if (!*folder && RegGetValueW(root, L"SOFTWARE\\Epic Games\\EOS", name, RRF_RT_REG_SZ, nullptr, folder, &size)) *folder = 0;
+            }
+            if (!*folder || !worker::readFile((std::wstring(folder) + L"\\EOSOVH-Win64-Shipping.dll").c_str(), file)) return;
+            static const uint8_t mine[2][16] = {{0xf5, 0xb3, 0xcc, 0x86, 0xf9, 0xdf, 0xce, 0x35, 0xf1, 0x3b, 0x56, 0xbd, 0x8f, 0x23, 0x0f, 0x59},
+                                                {0x34, 0x9b, 0x9b, 0xa7, 0x06, 0xf5, 0x90, 0xe3, 0xc6, 0x5d, 0x5c, 0x06, 0x21, 0xd3, 0x4c, 0xe9}};
+            for (size_t i = 0; i + 64 < file.size(); i++) {
+                if (file[i] != 'D' || memcmp(&file[i], "DXBC", 4)) continue;
+                const uint32_t size = dxbc::u32(&file[i + 24]);
+                if (size > file.size() - i) continue;
+                if (!memcmp(&file[i + 4], mine[0], 16)) g.VS = {&file[i], size};
+                if (!memcmp(&file[i + 4], mine[1], 16)) g.PS = {&file[i], size};
+            }
+            if (!g.VS.pShaderBytecode || !g.PS.pShaderBytecode) return;
+        } else {
+            HMODULE dc = LoadLibraryW(L"d3dcompiler_47.dll");
+            auto compile = dc ? (pD3DCompile)(void*)GetProcAddress(dc, "D3DCompile") : nullptr;
+            const char v[] = "void main(float2 t:TEXCOORD0,out float4 p:SV_Position,out float2 u:TEXCOORD0){p=float4(t.x*2-1,1-t.y*2,0,1);u=t;}";
+            const char c[] = "Texture2D shown:register(t0);SamplerState how:register(s0);float4 main(float4 p:SV_Position,float2 u:TEXCOORD0):SV_Target{return shown.Sample(how,u);}";
+            if (!compile || FAILED(compile(v, sizeof v - 1, nullptr, nullptr, nullptr, "main", "vs_5_0", 0, 0, vs.out(), error.out())) ||
+                FAILED(compile(c, sizeof c - 1, nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, ps.out(), error.out()))) return;
+            g.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+            g.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+        }
+        const D3D12_INPUT_ELEMENT_DESC input = {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0};
+        g.pRootSignature = r;
+        g.InputLayout = {&input, 1};
+        g.SampleMask = ~0u;
+        g.BlendState.RenderTarget[0] = {TRUE, FALSE, D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_OP_ADD, D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_OP_ADD, D3D12_LOGIC_OP_NOOP, D3D12_COLOR_WRITE_ENABLE_ALL};
+        g.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        g.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
+        g.RasterizerState.DepthClipEnable = TRUE;
+        g.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        g.NumRenderTargets = 1;
+        g.RTVFormats[0] = DXGI_FORMAT_R10G10B10A2_UNORM;
+        g.SampleDesc.Count = 1;
+        ID3D12PipelineState* p = nullptr;
+        if (SUCCEEDED(dev->CreateGraphicsPipelineState(&g, __uuidof(ID3D12PipelineState), (void**)&p))) { kept.push_back(p); preluded++; }
+    }
     void prelude() {
+        for (unsigned how : {2048u, 512u, 1024u}) if (spec.first & how) overlayPipeline(how);
         if (spec.first & 16 && !game.empty()) xess();
         if ((spec.first & 7) == 1 || (spec.first & 7) == 4 || (spec.first & 7) == 5) {
             HMODULE dc = LoadLibraryW(L"d3dcompiler_47.dll");
@@ -529,7 +629,7 @@ struct Gpu {
         }
     }
 
-    struct Counts { uint32_t srv = 0, cbv = 0, sampler = 0, uav = 0, flags = 0; bool any() const { return srv || cbv || sampler || uav; } };
+    struct Counts { uint32_t srv = 0, cbv = 0, sampler = 0, uav = 0, flags = 0; uint64_t spaces = 0; bool any() const { return srv || cbv || sampler || uav || spaces; } };
     // Unreal rounds the counts up so that many shaders share a root signature; how far depends on the GPU.
     Counts round(const PlanShader& s, bool uavs) const {
         auto up = [](uint32_t n, uint32_t most) { uint32_t p = 1; while (p < n) p *= 2; return n ? std::min(p, most) : 0; };
@@ -547,6 +647,7 @@ struct Gpu {
             if (!s.samplers && !all) c.sampler = 0;
             if (!s.uavs && !all) c.uav = 0;
             c.flags = flagsOf(s, rules);
+            if (s.flags & 64) { c.sampler = s.samplers; c.spaces = s.spaces; }  // Final Fantasy VII Rebirth, from a recording
         }
         return c;
     }
@@ -558,7 +659,7 @@ struct Gpu {
         Spec now = spec;
         for (int i = 4; i < 11; i++) key.push_back(*now.at(i));
         uint32_t extra = 0;
-        for (const Counts& c : stage) { key.insert(key.end(), {c.srv, c.cbv, c.sampler, c.uav}); extra |= c.flags; }
+        for (const Counts& c : stage) { key.insert(key.end(), {c.srv, c.cbv, c.sampler, c.uav, (uint32_t)c.spaces, (uint32_t)(c.spaces >> 32)}); extra |= c.flags; }
         key.push_back(extra);
         std::lock_guard<std::mutex> guard(m);
         auto it = roots.find(key);
@@ -584,7 +685,7 @@ struct Gpu {
             p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
             params.push_back(p);
         };
-        ranges.reserve(20);  // the parameters point into it
+        ranges.reserve(20 + 6 * 32);  // the parameters point into it
         auto table = [&](int i, D3D12_DESCRIPTOR_RANGE_TYPE type, uint32_t n, int flags) {
             if (!n) return;
             if (spec.data == 1) flags = 0;
@@ -610,6 +711,16 @@ struct Gpu {
                 p.ShaderVisibility = sees(i);
                 params.push_back(p);
             }
+        for (int i = 0; i < 6; i++) for (uint64_t left = stage[i].spaces; left; left >>= 5) {
+            const uint32_t space = left & 31;
+            ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, space, (D3D12_DESCRIPTOR_RANGE_FLAGS)(F_STATIC | F_LOOSE), D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND});
+            D3D12_ROOT_PARAMETER1 p = {};
+            p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            p.DescriptorTable.NumDescriptorRanges = 1;
+            p.DescriptorTable.pDescriptorRanges = &ranges.back();
+            p.ShaderVisibility = sees(i);
+            params.push_back(p);
+        }
         const bool nvidia = extra & 32 || spec.extra & 0x10000;
         auto nvidiaTable = [&] {  // NVIDIA's extensions, from 5.8 on
             ranges.push_back({D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 1001, D3D12_DESCRIPTOR_RANGE_FLAG_NONE, 0});
@@ -745,8 +856,129 @@ struct Gpu {
         return r;
     }
 
+    // Path of Exile 2 (see poe2_plan.h). Version 1.1.
+    const std::vector<Job::Own>* own = nullptr;
+    const std::vector<poe2::Form>* poeForms = nullptr;
+    std::map<std::string, Root> poeRoots;
+    std::string poeBytes(const PlanItem& t, bool compute) {
+        const poe2::Form& form = (*poeForms)[t.spare[0]];
+        std::vector<D3D12_ROOT_PARAMETER1> params;
+        std::vector<std::vector<D3D12_DESCRIPTOR_RANGE1>> tables;
+        tables.reserve(form.groups.size() + 3);  // the parameters point into them
+        const int stages[2] = {0, compute ? -1 : (int)SP};
+        auto seeOf = [&](int i) { return compute ? D3D12_SHADER_VISIBILITY_ALL : i ? D3D12_SHADER_VISIBILITY_PIXEL : D3D12_SHADER_VISIBILITY_VERTEX; };
+        for (int i = 0; i < 2; i++) if (stages[i] >= 0) for (uint8_t b : (*own)[t.s[stages[i]]].cbs) {
+            D3D12_ROOT_PARAMETER1 q = {};
+            q.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+            q.Descriptor = {b, 0, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE};
+            q.ShaderVisibility = seeOf(i);
+            params.push_back(q);
+        }
+        auto table = [&](std::vector<D3D12_DESCRIPTOR_RANGE1> g, D3D12_SHADER_VISIBILITY see) {
+            if (g.empty()) return;
+            tables.push_back(std::move(g));
+            D3D12_ROOT_PARAMETER1 q = {};
+            q.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            q.DescriptorTable = {(UINT)tables.back().size(), tables.back().data()};
+            q.ShaderVisibility = see;
+            params.push_back(q);
+        };
+        auto range = [](bool uav, UINT reg, UINT count, UINT place) {
+            const int checked = 0x10000;  // DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS
+            return D3D12_DESCRIPTOR_RANGE1{uav ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV : D3D12_DESCRIPTOR_RANGE_TYPE_SRV, count, reg, 0,
+                                           (D3D12_DESCRIPTOR_RANGE_FLAGS)(checked | (uav ? D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE : D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE)), place};
+        };
+        table({{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 16, 0, 0, D3D12_DESCRIPTOR_RANGE_FLAG_NONE, 0}}, D3D12_SHADER_VISIBILITY_ALL);
+        for (auto& g : form.groups) {
+            std::vector<D3D12_DESCRIPTOR_RANGE1> all;
+            for (auto& x : g) all.push_back(range(x.uav, x.reg, x.count, x.place));
+            table(std::move(all), D3D12_SHADER_VISIBILITY_ALL);
+        }
+        for (int i = 0; i < 2; i++) if (stages[i] >= 0) {  // what is not in the groups: one after another
+            std::set<std::pair<bool, UINT>> left;
+            for (uint32_t x : (*own)[t.s[stages[i]]].res) if (!form.has[(x >> 15 & 1 ? 128 : 0) + (x & 127)]) left.insert({x >> 15 & 1, x & 127});
+            std::vector<D3D12_DESCRIPTOR_RANGE1> all;
+            UINT place = 0;
+            for (auto& x : left) {
+                if (!all.empty() && (all.back().RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) == x.first && all.back().BaseShaderRegister + all.back().NumDescriptors == x.second) all.back().NumDescriptors++;
+                else all.push_back(range(x.first, x.second, 1, place));
+                place++;
+            }
+            table(std::move(all), seeOf(i));
+        }
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC d = {};
+        d.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+        d.Desc_1_1.NumParameters = (UINT)params.size();
+        d.Desc_1_1.pParameters = params.data();
+        d.Desc_1_1.Flags = (D3D12_ROOT_SIGNATURE_FLAGS)(compute ? 0x3e : 0x1d);
+        Com<ID3DBlob> blob, error;
+        std::string bytes;
+        if (SUCCEEDED(serialize(&d, blob.out(), error.out()))) bytes.assign((const char*)blob->GetBufferPointer(), blob->GetBufferSize());
+        return bytes;
+    }
+    const Root& poeRoot(const PlanItem& t, bool compute) {
+        const std::string bytes = poeBytes(t, compute);
+        std::lock_guard<std::mutex> guard(m);
+        Root& r = poeRoots[bytes];
+        if (r.made || bytes.empty()) return r;
+        r.bytes = bytes;
+        dev->CreateRootSignature(0, bytes.data(), bytes.size(), __uuidof(ID3D12RootSignature), (void**)&r.made);
+        return r;
+    }
+
     // Unity (since 6, at least): a root descriptor for each constant buffer, stage by stage, and then the tables of each
     // stage: textures, UAVs, samplers. Version 1.0. Seen in a recording of PEAK.
+    // Where Winds Meet: one for all, from a recording. Six constant buffers, a constant and five tables, for every stage.
+    const Root& messiahRoot() {
+        std::lock_guard<std::mutex> guard(m);
+        Root& r = unityRoots[{(unsigned)messiah::RULES}];
+        if (r.made) return r;
+        D3D12_ROOT_PARAMETER params[12] = {};
+        for (UINT i = 0; i < 6; i++) {
+            params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+            params[i].Descriptor = {i, 0};
+        }
+        params[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[6].Constants = {6, 0, 1};
+        const D3D12_DESCRIPTOR_RANGE ranges[5] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 32, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND}, {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 32, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND},
+                                                  {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 8, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND}, {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 49152, 0, 1, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND},
+                                                  {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 32768, 0, 2, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND}};
+        for (int i = 0; i < 5; i++) {
+            params[7 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            params[7 + i].DescriptorTable = {1, &ranges[i]};
+        }
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC d = {};
+        d.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
+        d.Desc_1_0 = {12, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+        Com<ID3DBlob> blob, error;
+        if (SUCCEEDED(serialize(&d, blob.out(), error.out()))) {
+            r.bytes.assign((const char*)blob->GetBufferPointer(), blob->GetBufferSize());
+            dev->CreateRootSignature(1, r.bytes.data(), r.bytes.size(), __uuidof(ID3D12RootSignature), (void**)&r.made);
+        }
+        return r;
+    }
+    // Battlefield V: one of the seven it has, as it makes them, by the stages there are.
+    const Root& frostRoot(const std::vector<PlanShader>& shaders, const PlanItem& t, bool compute) {
+        const bool system = shaders[t.s[front(t)]].flags & 64, patches = !compute && t.s[SH] != NOTHING, pixel = t.s[SP] != NOTHING;
+        const uint8_t buffers = compute ? shaders[t.s[0]].cbs : 0;  // 0: the ordinary compute one
+        const int which = compute ? buffers ? frostbite::SYSTEM_COMPUTE + std::min<int>(buffers, 14) - 1 : frostbite::COMPUTE : system ? frostbite::SYSTEM_PAIR : patches ? pixel ? frostbite::ALL : frostbite::NO_PIXEL : pixel ? frostbite::PAIR : frostbite::VERTEX;
+        std::lock_guard<std::mutex> guard(m);
+        Root& r = unityRoots[{(unsigned)frostbite::OURS, (unsigned)which}];
+        if (r.made) return r;
+        r.bytes.clear();
+        for (const char* p = frostbite::ROOTS[which]; *p; p += 2) { const char two[3] = {p[0], p[1], 0}; r.bytes += (char)strtoul(two, nullptr, 16); }
+        dev->CreateRootSignature(0, r.bytes.data(), r.bytes.size(), __uuidof(ID3D12RootSignature), (void**)&r.made);
+        return r;
+    }
+    const Root& stingrayRoot(bool compute) {
+        std::lock_guard<std::mutex> guard(m);
+        Root& r = unityRoots[{(unsigned)stingray::OURS, (unsigned)compute}];
+        if (r.made) return r;
+        r.bytes.clear();
+        for (const char* p = stingray::ROOTS[compute ? 0 : 1]; *p; p += 2) { const char two[3] = {p[0], p[1], 0}; r.bytes += (char)strtoul(two, nullptr, 16); }
+        dev->CreateRootSignature(0, r.bytes.data(), r.bytes.size(), __uuidof(ID3D12RootSignature), (void**)&r.made);
+        return r;
+    }
     const Root& unityRoot(const std::vector<PlanShader>& shaders, const PlanItem& t, bool compute) {
         static const int order[5] = {SV, SH, SD, SG, SP};
         static const D3D12_SHADER_VISIBILITY sees[5] = {D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_HULL, D3D12_SHADER_VISIBILITY_DOMAIN,
@@ -937,6 +1169,10 @@ struct Gpu {
         if (rules == redengine::RULES) return redRoot(compute);
         if (rules == reengine::RULES) return reRoot(shaders, t, compute);
         if (rules == unityplan::RULES) return unityRoot(shaders, t, compute);
+        if (rules == messiah::RULES) return messiahRoot();
+        if (rules == frostbite::OURS) return frostRoot(shaders, t, compute);
+        if (rules == stingray::OURS) return stingrayRoot(compute);
+        if (rules == poe2::RULES) return poeRoot(t, compute);
         if (compute) c[5] = round(shaders[t.s[0]], true);
         else {
             static const int from[5] = {SP, SV, SG, SH, SD};
@@ -963,7 +1199,19 @@ struct Maker {
 
     Maker(const Job& j, Gpu& g) : job(j), gpu(g), paks(j.paks.size()) {}
 
+    std::map<uint16_t, std::unique_ptr<poe2::Piece>> pieces;
     bool fetch(const PlanShader& s, Bytes& b, Body& d) {
+        if (job.rules == poe2::RULES) {
+            auto& p = pieces[s.pak];
+            if (!p) p.reset(new poe2::Piece(job.paks[s.pak]));
+            const bool ok = p->get(s.at, s.size, b);
+            if (pieces.size() > 400 / MAX_THREADS) pieces.clear();  // a process can have 512 files open
+            if (!ok) return false;
+            d = Body();
+            d.code = b.data();
+            d.size = d.whole = (uint32_t)b.size();
+            return true;
+        }
         if (s.length)
             for (Open& g : near_) if (g.pak == s.pak && g.at == s.at) return piece(s, g.data, b, d);
         auto& p = paks[s.pak];
@@ -976,8 +1224,17 @@ struct Maker {
             if (ec) p->length = 0;
         }
         b = s.lock ? p->readLocked(s.at, s.size, s.lock % 16) : p->read(s.at, s.size);
-        if (job.rules == redengine::RULES || job.rules == reengine::RULES || job.rules == unityplan::RULES) {  // the shader as it is
+        if (job.rules == redengine::RULES || job.rules == reengine::RULES || job.rules == unityplan::RULES || job.rules == frostbite::OURS || job.rules == stingray::OURS) {  // the shader as it is
             if (b.size() < 32) return false;
+            d = Body();
+            d.code = b.data();
+            d.size = d.whole = (uint32_t)b.size();
+            return true;
+        }
+        if (job.rules == messiah::RULES) {
+            Bytes plain(s.plain);
+            if (!blob::lz4(b.data(), b.size(), plain.data(), plain.size()) || plain.size() < 32) return false;
+            b.swap(plain);
             d = Body();
             d.code = b.data();
             d.size = d.whole = (uint32_t)b.size();
@@ -1027,7 +1284,7 @@ struct Maker {
         bool apart = false;  // the extensions are in the space of their own
         for (uint32_t s : t.s) if (s != NOTHING && job.shaders[s].nv) { nv = job.shaders[s].nv; apart = job.shaders[s].flags & 32; }
         if (apart && gpu.spec.extra & 0x20000) nv = 0;  // the whole device was told already
-        const bool newer = gpu.rules && gpu.rules != unityplan::RULES && (gpu.rules != reengine::RULES || (!compute && t.s[SV] == NOTHING));  // mesh shaders in the places of hull and domain
+        const bool newer = gpu.rules && gpu.rules != unityplan::RULES && gpu.rules != messiah::RULES && gpu.rules != frostbite::OURS && gpu.rules != stingray::OURS && gpu.rules != poe2::RULES && (gpu.rules != reengine::RULES || (!compute && t.s[SV] == NOTHING));  // mesh shaders in the places of hull and domain
         const bool meshes = newer && !compute && d[SH].code;
         struct Local {  // the extensions, only while this pipeline is created
             Gpu& g; bool on = false;
@@ -1053,6 +1310,7 @@ struct Maker {
         } timer(ms);
         Com<ID3D12PipelineState> pso;
         HRESULT hr;
+        if (compute && gpu.rules == frostbite::OURS && job.shaders[t.s[0]].flags & 128 && !local.set(7, 0)) return E_NOTIMPL;
         if (compute) {
             D3D12_COMPUTE_PIPELINE_STATE_DESC p = {};
             p.pRootSignature = root;
@@ -1246,6 +1504,8 @@ inline int run(const wchar_t* path, unsigned first, const Spec& spec, bool again
     Gpu gpu;
     gpu.spec = spec;
     gpu.follow(job.rules, job.kuro);
+    gpu.own = &job.own;
+    gpu.poeForms = &job.forms;
     gpu.game = job.game();
     gpu.notes = folderOf(path);
     if (int e = gpu.open()) return e;
@@ -1319,7 +1579,7 @@ inline int run(const wchar_t* path, unsigned first, const Spec& spec, bool again
                     std::lock_guard<std::mutex> guard(logLock);
                     if (slow) { fprintf(slow, "%llu s: pipeline %u, stage %u, %u bytes, %.0f ms\n", (unsigned long long)(GetTickCount64() - begun) / 1000, i, s.stage, s.length ? s.length : s.plain, maker.ms); fflush(slow); }
                 }
-                for (uint32_t other : job.items[i].spare) {
+                if (job.rules != poe2::RULES) for (uint32_t other : job.items[i].spare) {
                     if (hr != E_INVALIDARG || other == NOTHING) break;
                     x.s[front(x)] = other;
                     if (SUCCEEDED(hr = maker.make(x))) rescued++;
@@ -1398,6 +1658,8 @@ inline int why(const wchar_t* path, const Spec& spec, bool explain) {
     Gpu gpu;
     gpu.spec = spec;
     gpu.follow(job.rules, job.kuro);
+    gpu.own = &job.own;
+    gpu.poeForms = &job.forms;
     gpu.game = job.game();
     gpu.notes = folderOf(path);
     if (int e = gpu.open()) { fprintf(f, "%s: DirectX 12 did not start (%d)\n", spec.words().c_str(), e); fclose(f); return e; }
@@ -1414,8 +1676,11 @@ inline int why(const wchar_t* path, const Spec& spec, bool explain) {
     fs::path keep = fs::path(folder) / "why";
     if (explain) { std::error_code ec; fs::create_directory(keep, ec); }
     unsigned made = 0, tried = 0, meshes = 0, byWay[Maker::WAYS] = {};
-    for (uint32_t i : numbers(folder + L"samples.txt", job.items.size())) {
-        if (tried >= 60) break;
+    // With `explain` and few rejected, all of them
+    const std::vector<uint32_t> failed = explain ? numbers(folder + L"failed.txt", job.items.size()) : std::vector<uint32_t>();
+    const bool all = !failed.empty() && failed.size() <= 400;
+    for (uint32_t i : all ? failed : numbers(folder + L"samples.txt", job.items.size())) {
+        if (!all && tried >= 60) break;
         if (queue.p) queue->ClearStoredMessages();
         if (explain) { maker.keepIn = keep; maker.keepAs = std::to_string(i); }
         HRESULT hr = maker.make(job.items[i]);
@@ -1480,6 +1745,8 @@ inline int find(const wchar_t* path, const Spec& process, unsigned seed, bool fi
     Gpu gpu;
     gpu.spec = process;
     gpu.follow(job.rules, job.kuro);
+    gpu.own = &job.own;
+    gpu.poeForms = &job.forms;
     gpu.game = job.game();
     gpu.notes = folderOf(path);
     if (int e = gpu.open()) return e;
@@ -1669,7 +1936,8 @@ inline int index(const wchar_t* path, const wchar_t* askedBy = nullptr, const wc
 using CacheKey = std::pair<uint64_t, uint64_t>;
 struct CacheEntry { CacheKey key; uint32_t type, when; uint64_t sum = 0; };  // sum: of the code, if asked for
 // Final code (0x41) and the parts that are renewed when a program asks for a shader (0x11), for a program's name.
-inline std::vector<CacheEntry> cacheEntries(const std::string& program, const std::function<bool(const CacheKey&)>& sums = nullptr) {
+// `all`: every type, also the improved versions the driver makes by itself (0x12, 0x82, 0x102).
+inline std::vector<CacheEntry> cacheEntries(const std::string& program, const std::function<bool(const CacheKey&)>& sums = nullptr, bool all = false) {
     std::vector<CacheEntry> out;
     wchar_t local[MAX_PATH] = L"";
     GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
@@ -1702,7 +1970,7 @@ inline std::vector<CacheEntry> cacheEntries(const std::string& program, const st
                 c.sum = 1469598103934665603ull;
                 for (const uint8_t *p = e + 96, *q = e + 32 + length; p < q; p++) c.sum = (c.sum ^ *p) * 1099511628211ull;
             }
-            if (c.type == 0x11 || c.type == 0x41 || c.type == 0x21) out.push_back(c);  // 0x21: ray tracing
+            if (all || c.type == 0x11 || c.type == 0x41 || c.type == 0x21) out.push_back(c);  // 0x21: ray tracing
             at += 32 + length;
         }
         if (d) UnmapViewOfFile(d);
@@ -1729,6 +1997,8 @@ inline int attempt(const wchar_t* path, const Spec& spec, int only = -1) {
     Gpu gpu;
     gpu.spec = spec;
     gpu.follow(job.rules, job.kuro);
+    gpu.own = &job.own;
+    gpu.poeForms = &job.forms;
     gpu.game = job.game();
     gpu.notes = folderOf(path);
     if (only == -2) {
@@ -1787,6 +2057,8 @@ inline int compare(const wchar_t* path, const wchar_t* recording, const Spec& sp
     if (!job.open(path)) return 2;
     Gpu gpu;
     gpu.follow(job.rules, job.kuro);
+    gpu.own = &job.own;
+    gpu.poeForms = &job.forms;
     gpu.spec = spec;  // the game's own way, as when compiling: without it every signature would look different
     if (int e = gpu.open()) return e;
     std::vector<uint8_t> raw;

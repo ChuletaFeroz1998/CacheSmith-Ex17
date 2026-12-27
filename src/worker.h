@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 #include "dxbc.h"
+#include "inflate.h"
 
 // D3D11CreateDevice from a picked DLL (ReShade as d3d11.dll), else Windows' own.
 inline HRESULT preloadD3D11(IDXGIAdapter* a, D3D_DRIVER_TYPE t, HMODULE sw, UINT flags, const D3D_FEATURE_LEVEL* levels, UINT n, UINT sdk,
@@ -85,6 +86,30 @@ struct Mapped {
     size_t size() const { return n; }
     const uint8_t& operator[](size_t i) const { return p[i]; }
 };
+
+// One shader of a pack: [u32 size][DXBC], or, with the highest bit of the size set, [u32 size][u32 size unpacked][deflate], which
+// is unpacked into `room`. False if it is cut short; an unreadable one comes out empty.
+inline bool entry(const Mapped& data, size_t& at, const uint8_t*& b, uint32_t& size, std::vector<uint8_t>& room) {
+    if (at + 4 > data.size()) return false;
+    const uint32_t v = dxbc::u32(&data[at]), n = v & 0x7fffffff;
+    if (n > data.size() - at - 4) return false;
+    b = &data[at] + 4;
+    size = n;
+    at += 4 + (size_t)n;
+    if (!(v >> 31)) return true;
+    const uint32_t plain = n > 4 ? dxbc::u32(b) : 0;
+    room.assign(plain <= 64u << 20 ? plain : 0, 0);
+    size = !room.empty() && zlib::raw(b + 4, n - 4, room.data(), plain) ? plain : 0;
+    b = room.data();
+    if (size > 32 && memcmp(b, "DXBC", 4)) {  // Unreal's: its own table comes first, and more after the code
+        static const char word[] = "DXBC";
+        const size_t skip = std::search(b, b + size, word, word + 4) - b;
+        const uint32_t code = skip + 32 < size ? dxbc::u32(b + skip + 24) : 0;
+        size = code <= size - skip ? code : 0;
+        b += size ? skip : 0;
+    }
+    return true;
+}
 
 // `levels`: 0, level 11.0 only; 1, as Unity does, with 11.1 if there is one; 2, the highest the card has, from a list of
 // all of them (The Sims 4; with an NVIDIA card of today that is 12.1). The driver files what it compiles under the level too.
@@ -227,22 +252,23 @@ inline int run(const wchar_t* pack, unsigned first, bool dry = false, int levels
     QueryPerformanceCounter(&t0);
 
     unsigned index = 0, errors = 0;
+    std::vector<uint8_t> room, ahead;
     for (size_t at = 0; at + 4 <= data.size(); index++) {
-        uint32_t size = dxbc::u32(&data[at]);
-        const uint8_t* b = &data[at + 4];
-        at += 4 + (size_t)size;
-        if (at > data.size()) break;
-        if (index < first) continue;
+        const size_t here = at;
+        uint32_t size = 0;
+        const uint8_t* b = nullptr;
+        if (index < first) { at += 4 + (size_t)(dxbc::u32(&data[at]) & 0x7fffffff); continue; }
+        if (!entry(data, at, b, size, room)) break;
         say("AT %u %u\n", index, errors);
         if (dry && ready.empty() && (!first || index >= first + 256)) {
             lap(1);
-            size_t p = at - 4 - (size_t)size;
-            for (unsigned i = index; i < index + 128 && p + 4 <= data.size(); i++) {
-                uint32_t n = dxbc::u32(&data[p]);
-                if (p + 4 + (size_t)n > data.size()) break;
-                dxbc::Stage s = dxbc::stage(&data[p + 4], n);
-                if (s == dxbc::PS || s == dxbc::VS || s == dxbc::CS) ready[i] = create(&data[p + 4], n);
-                p += 4 + (size_t)n;
+            size_t p = here;
+            for (unsigned i = index; i < index + 128; i++) {
+                const uint8_t* c = nullptr;
+                uint32_t n = 0;
+                if (!entry(data, p, c, n, ahead)) break;
+                dxbc::Stage s = dxbc::stage(c, n);
+                if (s == dxbc::PS || s == dxbc::VS || s == dxbc::CS) ready[i] = create(c, n);
             }
             lap(0);
         }

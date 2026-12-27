@@ -55,12 +55,13 @@ inline bool meshUavs(unsigned r) { return r == 5; }
 inline bool raysKnown(unsigned r) { return r == 0 || r == 1 || r == 3 || r == 4; }  // ray tracing pipelines: 4.26 to 5.4 (see unreal_rays.h)
 inline bool nvidiaTable(unsigned r) { return r == 5; }                        // a table for NVIDIA's extensions, in space 1001
 struct PlanHeader { uint32_t magic, paks, shaders, known, items, keyed, rules; uint8_t key[32]; };  // the `known` items come first; keyed: 1 = with a key, 2 = the 4.26 of Kuro
-static const uint32_t PLAN_MAGIC = 0x37505753;
+static const uint32_t PLAN_MAGIC = 0x39505753;
 struct PlanShader { uint64_t at; uint32_t size, plain, skip, length; uint16_t pak; uint8_t stage, cbs, samplers, srvs, uavs;
-                    uint8_t nv, lock, flags; };  // nv: UAV slot + 1 of NVIDIA's shader extensions, 0 without them.
+                    uint8_t nv, lock, flags; uint64_t spaces; };  // nv: UAV slot + 1 of NVIDIA's shader extensions, 0 without them.
                                           // lock: 0, or 16 + where the encrypted blocks start (modulo 16)
                                           // flags: see Body. skip, length: its piece of a group of shaders;
                                           // length 0 = not in a group
+                                          // spaces: the register spaces of its lists of textures without end, in the order it has them: 5 bits each, the first in the lowest
 // Shader numbers: compute alone in s[0] (its stage says so), or V H D P G. `spare` holds other vertex shaders
 // that give the same root signature, to try if the runtime rejects the pair.
 struct PlanItem { uint32_t s[5]; uint32_t spare[3] = {NOTHING, NOTHING, NOTHING}; };
@@ -70,9 +71,12 @@ inline int front(const PlanItem& t) { return t.s[SV] != NOTHING ? SV : SH; }
 // ---- one shader as Unreal stores it: resource table, DXBC container, optional data
 struct Body {
     const uint8_t* code = nullptr; uint32_t size = 0, whole = 0;  // whole: with the optional data that follows
-    bool counts = false, oddExtension = false;
+    bool counts = false, oddExtension = false, square = false;  // square: as in Final Fantasy VII Rebirth
     uint8_t flags = 0;  // 1 = diagnostic buffer, 2 and 4 = bindless resources and samplers, 8 = AMD's extensions,
-                        // 16 = root constants, 32 = NVIDIA's extensions with a table of their own
+                        // 16 = root constants, 32 = NVIDIA's extensions with a table of their own,
+                        // 64 = Square Enix's root signature: as many samplers as the shader has, and `spaces`
+    uint64_t spaces = 0;
+    std::string note;  // of those with several spaces, what the list says and what the game keeps apart, to check the order
     uint8_t nv = 0;
     uint8_t samplers = 0, srvs = 0, cbs = 0, uavs = 0;
 };
@@ -121,7 +125,8 @@ inline Body body(const Bytes& b) {
         uint32_t n = dxbc::u32(&b[at + 1]);
         at += 5;
         if (n > b.size() - 4 - at) break;
-        if (key == 'p' && (n == 8 || n == 5)) { r.counts = true; if (n == 5) r.flags |= (b[at] & 6) | (b[at] & 8 ? 16 : 0) | (b[at] & 64 ? 1 : 0); r.samplers = b[at + 1]; r.srvs = b[at + 2]; r.cbs = b[at + 3]; r.uavs = b[at + 4]; }
+        if (key == 'p' && (n == 8 || n == 5 || n == 40)) { r.counts = true; r.square = n == 40; if (r.square) r.flags |= 64;  // 40: the 4.26 of Square Enix, the same first five and the rest zeros
+            if (n == 5) r.flags |= (b[at] & 6) | (b[at] & 8 ? 16 : 0) | (b[at] & 64 ? 1 : 0); r.samplers = b[at + 1]; r.srvs = b[at + 2]; r.cbs = b[at + 3]; r.uavs = b[at + 4]; }
         if (key == 'x' && (n == 1 || n == 2) && b[at] & 16) r.flags |= 1;
         if (key == 'v' && n > 4) {  // count, then: vendor, buffer, slot, size, bound, type
             uint32_t count = dxbc::u32(&b[at]), width = count ? (n - 4) / count : 0;
@@ -135,6 +140,38 @@ inline Body body(const Bytes& b) {
             }
         }
         at += n;
+    }
+    if (uint32_t len = 0, head = 0, count = 0; r.code && r.square) {
+        const uint8_t* v = dxbc::chunk(r.code, r.size, "PSV0", &len);
+        if (v && len >= 8 && (head = dxbc::u32(v)) <= len - 8 && (count = dxbc::u32(v + 4 + head)) && len - 8 - head >= 4) {
+            const uint32_t each = dxbc::u32(v + 8 + head);
+            for (uint32_t i = 0; each >= 16 && i < count && 12ull + head + (uint64_t)each * (i + 1) <= len; i++) {
+                const uint8_t* e = v + 12 + head + (size_t)each * i;  // type, space, first, last
+                const uint32_t space = dxbc::u32(e + 4);
+                if (dxbc::u32(e) < 3 || dxbc::u32(e) > 5 || !space || space > 31) continue;
+                // In the order of the shader's own list, not from low to high: with another order the root signature is another
+                // one, and so is the key (15 pipelines of a recording, 45 to 230 ms each, all of them with such a list).
+                int k = 0;
+                while (k < 12 && (r.spaces >> 5 * k & 31) && (r.spaces >> 5 * k & 31) != space) k++;
+                if (k < 12) r.spaces |= (uint64_t)space << 5 * k;
+                char c[48];
+                snprintf(c, sizeof c, " %u:%u:%u:%u", dxbc::u32(e), space, dxbc::u32(e + 8), dxbc::u32(e + 12));
+                r.note += c;
+            }
+            if (r.spaces >> 5) {
+                char c[8];
+                std::string all;
+                for (int i = 4; i < 20; i++) { snprintf(c, sizeof c, "%02x", r.code[i]); all += c; }
+                all += r.note + " |";
+                for (size_t at = end; at + 5 <= b.size() - 4;) {
+                    const uint32_t n = dxbc::u32(&b[at + 1]);
+                    if (n > b.size() - 9 - at) break;
+                    if (b[at] == 'p' || b[at] == 'x' || b[at] == '6') { all += ' '; all += (char)b[at]; all += ':'; for (uint32_t i = 0; i < n && i < 64; i++) { snprintf(c, sizeof c, "%02x", b[at + 5 + i]); all += c; } }
+                    at += 5 + (size_t)n;
+                }
+                r.note = all;
+            } else r.note.clear();
+        }
     }
     // Some use NVIDIA's extensions without saying so in that data (Gears of War: E-Day, those that trace rays): what
     // gives them away is a UAV in space 1001 in the shader's own list of resources.
@@ -218,7 +255,7 @@ inline int kindOf(const Body& d) {
     if (!c || len < 4) return -1;
     static const int kinds[6] = {SP, SV, SG, SH, SD, SC};
     const uint32_t k = dxbc::u32(c) >> 16;
-    return k < 6 ? kinds[k] : k == 6 ? 100 : -1;
+    return k < 6 ? kinds[k] : k == 6 ? 100 : k == 13 ? SH : k == 14 ? SD : -1;  // 13 and 14: mesh and amplification, numbered as in 5.x
 }
 
 // A shader library inside a .pak. If the .pak compresses it as a whole, it is first unpacked to a file in `folder`.
@@ -326,7 +363,13 @@ struct Analysis {
         return exactMemo[key] = ok;
     }
     // The same for mesh shaders, whose values come from two lists and are matched by name.
+    std::vector<std::string> notes;  // see Body::note
     std::map<std::tuple<int, int, int>, bool> meshMemo;
+    // DirectX turns down a mesh shader and a pixel shader when a value has other components in one than in the other, even if the
+    // pixel shader reads fewer (with vertex shaders that is fine); the register does not matter. Checked in Final Fantasy VII
+    // Rebirth against 41,127 pairs tried: it tells all of those turned down (9,875) and none of the rest. Not used in other
+    // games, which turn down almost none.
+    bool sameParts(uint32_t reads, uint32_t given) const { return square ? reads == given : !(reads & ~given); }
     bool meshFits(const Shader& m, const Shader& p) {
         auto it = meshMemo.emplace(std::make_tuple(m.outMore, m.inMore, p.inMore), true);
         if (!it.second) return it.first->second;
@@ -336,7 +379,7 @@ struct Analysis {
             for (int list : {m.outMore, m.inMore})
                 for (auto& y : details[list])
                     found |= std::get<0>(x.first) == std::get<0>(y.first) && std::get<1>(x.first) == std::get<1>(y.first) &&
-                             x.second.first == y.second.first && !(x.second.second & ~y.second.second);
+                             x.second.first == y.second.first && sameParts(x.second.second, y.second.second);
             ok &= found;
         }
         return it.first->second = ok;
@@ -525,6 +568,7 @@ struct Analysis {
     }
 
     // A few shaders of every kind, as they come in the game, to study what is not known: [size][stage][bytes]...
+    bool square = false;  // the 4.26 of Square Enix
     FILE* samples = nullptr;
     std::map<std::string, unsigned> kinds;
     void sample(unsigned stage, const Body& d, const Bytes& b) {
@@ -549,13 +593,16 @@ struct Analysis {
         if (d.oddExtension) { vendor++; return; }  // an extension we do not know how to ask for
         if (d.nv) nvidia++;
         s.usable = true;
-        if (!rules) {  // Kuro (Wuthering Waves) counts two more kinds in 4.26, so the others have other numbers
+        if (!rules || d.square) {  // Kuro (Wuthering Waves) and Square Enix count two more kinds in 4.26, so the others have other numbers
             const int kind = kindOf(d);
             s.rays = kind == 100;
             if (kind >= 0 && kind < 100 && kind != s.p.stage) { s.p.stage = (uint8_t)kind; renumbered++; }
         }
         s.p.cbs = d.cbs; s.p.samplers = d.samplers; s.p.srvs = d.srvs; s.p.uavs = d.uavs; s.p.nv = d.nv;
         s.p.flags = rules ? d.flags : 0;
+        s.p.spaces = d.spaces;
+        if (!d.note.empty() && notes.size() < 4000) notes.push_back(std::to_string(s.p.stage) + " " + d.note);
+        square |= d.square;
         unsigned v[4] = {d.cbs, d.samplers, d.srvs, d.uavs};
         for (int i = 0; i < 4; i++) most[i] = std::max(most[i], v[i]);
         if (s.p.stage > SG) return;
@@ -946,7 +993,10 @@ inline Plan plan(const fs::path& paksDir, const fs::path& out, const Progress& p
                 else {
                     Library from(p, e, out, "library_list.bin", progress);
                     if (from.size > 512u << 20) throw std::runtime_error("too big");
-                    pipelines(from.get(0, from.size), known);
+                    const Bytes list = from.get(0, from.size);
+                    // As it is in the game, to study the ones that cannot be read
+                    if (list.size() < 16u << 20) { File raw{openFile(out / "game_list.bin", "wb")}; if (raw.f) fwrite(list.data(), 1, list.size(), raw.f); }
+                    pipelines(list, known);
                 }
             } catch (std::runtime_error& x) { fprintf(report.f, "  %s\n", x.what()); }
         }
@@ -1097,7 +1147,8 @@ inline Plan plan(const fs::path& paksDir, const fs::path& out, const Progress& p
 
     std::vector<PlanItem> items;
     std::unordered_map<uint64_t, uint32_t> done;  // shader number + root signature -> the item that covers it
-    std::unordered_map<uint64_t, uint32_t> rootIds;
+    std::unordered_map<uint64_t, uint32_t> rootIds, further;
+    std::map<std::pair<uint64_t, uint32_t>, uint32_t> forms;
     auto rootKey = [&](const PlanItem& t) {
         uint64_t k = 0, extra = 0;
         for (int i = 0; i < 5; i++) {
@@ -1110,7 +1161,14 @@ inline Plan plan(const fs::path& paksDir, const fs::path& out, const Progress& p
             k = k << 8 | v;
         }
         k = k << 8 | extra << 1 | (all[t.s[front(t)]].p.stage == SC);
-        return (uint64_t)rootIds.emplace(k, (uint32_t)rootIds.size()).first->second;
+        uint64_t id = rootIds.emplace(k, (uint32_t)rootIds.size()).first->second;
+        if (a.square) for (int i = 0; i < 5; i++) {  // the exact number of samplers and the lists without end count too
+            if (t.s[i] == NOTHING) continue;
+            const PlanShader& p = all[t.s[i]].p;
+            const uint64_t form = forms.emplace(std::make_pair(p.spaces, (uint32_t)p.samplers), (uint32_t)forms.size()).first->second;
+            id = 1000000 + further.emplace(id << 32 | form << 3 | (uint64_t)i, (uint32_t)further.size()).first->second;
+        }
+        return id;
     };
     // Adds the pipeline if at least one of its stages is new with this root signature.
     auto add = [&](const PlanItem& t, bool always) {
@@ -1207,7 +1265,7 @@ inline Plan plan(const fs::path& paksDir, const fs::path& out, const Progress& p
     struct Kind { uint32_t vertex = NOTHING; unsigned count = 0; bool global = false; };
     std::map<std::vector<uint32_t>, Kind> kinds;  // vertex shaders that give the same values and need the same resources
     std::map<std::vector<uint32_t>, std::map<int, unsigned>> seen;  // resources -> input of the pixel shader -> times, in the game's list
-    auto needs = [&](uint32_t v) { const PlanShader& p = all[v].p; return std::vector<uint32_t>{std::min<uint32_t>(p.cbs, 16), rules ? tablesOf(p, rules) : 0, rules ? flagsOf(p, rules) : 0}; };
+    auto needs = [&](uint32_t v) { const PlanShader& p = all[v].p; return std::vector<uint32_t>{std::min<uint32_t>(p.cbs, 16), rules ? tablesOf(p, rules) : 0, rules ? flagsOf(p, rules) : 0, a.square ? p.samplers : 0u, (uint32_t)p.spaces, (uint32_t)(p.spaces >> 32)}; };
     for (uint32_t v = 0; v < all.size(); v++) {
         if (!all[v].usable || all[v].p.stage != SV || !all[v].position) continue;
         std::vector<uint32_t> k = needs(v);
@@ -1290,6 +1348,7 @@ inline Plan plan(const fs::path& paksDir, const fs::path& out, const Progress& p
         // How far a shader is from giving what the pixel shader reads; -1 if a name is missing.
         auto distance = [&](const Shader& from, const Shader& p) {
             int bad = 0;
+            if (a.square && from.p.stage == SH && !a.meshFits(from, p)) return -1;
             for (auto& x : a.details[p.inMore]) {
                 int best = -1;
                 for (int list : {from.outMore, from.p.stage == SH ? from.inMore : -1}) if (list >= 0)
@@ -1335,6 +1394,16 @@ inline Plan plan(const fs::path& paksDir, const fs::path& out, const Progress& p
         }
     }
     const size_t loose = items.size() - beforeLoose;
+    if (a.square) if (File sig{openFile(out / "signatures.txt", "wb")}; sig.f) {  // to check the rule above against what DirectX turned down
+        for (auto& x : a.notes) fprintf(sig.f, "S %s\n", x.c_str());
+        for (size_t i = 0; i < a.details.size(); i++) {
+            fprintf(sig.f, "L %zu", i);
+            for (auto& x : a.details[i]) fprintf(sig.f, " %s%u:%u:%x:%u", std::get<0>(x.first).c_str(), std::get<1>(x.first), std::get<2>(x.first), x.second.second, x.second.first);
+            fputc('\n', sig.f);
+        }
+        for (size_t i = 0; i < all.size(); i++)
+            if (all[i].p.stage == SH || all[i].p.stage == SP) fprintf(sig.f, "%c %zu %d %d\n", all[i].p.stage == SH ? 'M' : 'P', i, all[i].outMore, all[i].inMore);
+    }
     if (File last{openFile(out / "loose.txt", "wb")}; last.f) fprintf(last.f, "%zu\n", beforeLoose);
 
     std::vector<bool> used(all.size());
@@ -1354,7 +1423,7 @@ inline Plan plan(const fs::path& paksDir, const fs::path& out, const Progress& p
             together.size(), pct(together.size(), knownPairs.size()), predicted.size(), pct(predicted.size(), knownPairs.size()));
     fprintf(f, "\nKinds of shaders (stage, flags: 1 diagnostic buffer, 2 and 4 bindless, 16 root constants; letters of their extra data):\n");
     for (auto& x : a.kinds) fprintf(f, "  %8u  %s\n", x.second, x.first.c_str());
-    fprintf(f, "\nRoot signatures: %zu, with the rules of Unreal %s\n", rootIds.size(), rulesName(rules));
+    fprintf(f, "\nRoot signatures: %zu, with the rules of Unreal %s\n", a.square ? further.size() : rootIds.size(), a.square ? "5.1, as Square Enix changed them (some counted more than once)" : rulesName(rules));
     fprintf(f, "\nPlan: %zu new pipelines\n  compute %zu\n  vertex+pixel %zu\n  %s %zu\n  geometry %zu\n  vertex only %zu\n",
             items.size() - knownCount, computeCount, beforeApart - knownCount - computeCount - tess - geo - mesh, rules ? "mesh" : "tessellation", rules ? mesh : tess, geo, alone);
 
@@ -1370,7 +1439,7 @@ inline Plan plan(const fs::path& paksDir, const fs::path& out, const Progress& p
         items.resize(knownCount);
         result.listed = true;
     }
-    PlanHeader head = {PLAN_MAGIC, (uint32_t)paks.size(), (uint32_t)all.size(), (uint32_t)knownCount, (uint32_t)items.size(), (rawKey ? 1u : 0u) | (a.renumbered > a.all.size() / 10 ? 2u : 0u), rules, {}};
+    PlanHeader head = {PLAN_MAGIC, (uint32_t)paks.size(), (uint32_t)all.size(), (uint32_t)knownCount, (uint32_t)items.size(), (rawKey ? 1u : 0u) | (a.renumbered > a.all.size() / 10 && !a.square ? 2u : 0u), rules, {}};
     if (rawKey) memcpy(head.key, rawKey, 32);
     bool ok = fwrite(&head, sizeof head, 1, bin.f) == 1;
     for (auto& p : paks) {
@@ -1382,7 +1451,7 @@ inline Plan plan(const fs::path& paksDir, const fs::path& out, const Progress& p
     ok &= items.empty() || fwrite(items.data(), sizeof(PlanItem), items.size(), bin.f) == items.size();
     std::error_code gone;
     fs::remove(out / "rays.bin", gone);
-    if (raysKnown(rules)) {  // ray tracing shaders, for unreal_rays.h: first the engine's
+    if (raysKnown(rules) && !a.square) {  // ray tracing shaders, for unreal_rays.h: first the engine's
         std::set<uint32_t> engine;
         for (size_t g : a.globals) engine.insert(a.groups[g].begin(), a.groups[g].end());
         std::vector<uint32_t> rays;
