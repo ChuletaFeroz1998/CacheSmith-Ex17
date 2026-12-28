@@ -1,4 +1,4 @@
-#define APP_TITLE L"CacheSmith v1.01 (experimental 3)"
+#define APP_TITLE L"CacheSmith v1.01 (experimental 4)"
 // CacheSmith: test build. Extracts the DirectX 11 shaders of HoYoverse games through
 // AnimeStudio.CLI (a separate program) and compiles them into the driver cache.
 #define WIN32_LEAN_AND_MEAN
@@ -238,7 +238,8 @@ static bool notOpened(const Game& m, int api) {
 }
 static bool isFrost(const Game& m) { return m.engine && !wcscmp(m.engine, L"Frostbite"); }  // Battlefield V
 static bool isStingray(const Game& m) { return m.engine && !wcscmp(m.engine, L"Stingray"); }  // Helldivers 2
-static bool ownList(const Game& m) { return isRed(m) || isMessiah(m) || isFrost(m) || isStingray(m); }  // an engine of their own, in DirectX 12, with nothing to search
+static bool isHalo(const Game& m) { return m.engine && !wcscmp(m.engine, L"Slipspace"); }  // Halo Infinite
+static bool ownList(const Game& m) { return isRed(m) || isMessiah(m) || isFrost(m) || isStingray(m) || isHalo(m); }  // an engine of their own, in DirectX 12, with nothing to search
 static bool isKeen(const Game& m) { return m.engine && !wcscmp(m.engine, L"Keen"); }  // Enshrouded: Vulkan
 static bool isSource(const Game& m) { return m.engine && !wcscmp(m.engine, L"Source"); }  // Black Mesa, Garry's Mod, Left 4 Dead 2...
 static bool isGmod(const Game& m) { return isSource(m) && m.host && !_wcsicmp(m.host, L"gmod_win64.exe"); }
@@ -265,7 +266,7 @@ static bool only11(const Game& m) {
     int a = 0, b = 0;
     return isOwn11(m) || reOld(m) || (m.paks && m.engine && swscanf(m.engine, L"%d.%d", &a, &b) == 2 && a == 4 && b < 26);
 }
-static bool only12(const Game& m) { return isRed(m) || isStingray(m) || isPoe2(m) || (isRe(m) && !reOld(m)) || isKeen(m) || isDx9(m) || isFortnite(m) || (m.paks && (!_wcsnicmp(m.paks, L"MortalShell2\\", 13) || !_wcsnicmp(m.paks, L"M1\\", 3))); }
+static bool only12(const Game& m) { return isRed(m) || isStingray(m) || isHalo(m) || isPoe2(m) || (isRe(m) && !reOld(m)) || isKeen(m) || isDx9(m) || isFortnite(m) || (m.paks && (!_wcsnicmp(m.paks, L"MortalShell2\\", 13) || !_wcsnicmp(m.paks, L"M1\\", 3))); }
 
 static bool ignoresCache(const Game& m) {
     // By project folder, as {L"Project\\", exe or nullptr}. None now: Beast of Reincarnation was the last (see `savedMatch`).
@@ -1031,6 +1032,7 @@ static unsigned rulesOf(const Game& m) {
     if (isMessiah(m)) return messiah::RULES;
     if (isFrost(m)) return frostbite::OURS;
     if (isStingray(m)) return stingray::OURS;
+    if (isHalo(m)) return halo::OURS;
     if (isRe(m)) return reengine::RULES;
     if (isPoe2(m)) return poe2::RULES;
     int major = 0, minor = 0;
@@ -1063,7 +1065,7 @@ static bool analyze(const wstring& work) {
             if (cancel) throw Stopped();
             update([&] { cur->st.step = done; cur->st.total = total; });
         };
-        unreal::Plan p = isPoe2(*cur) ? poe2::plan(cur->dir, work, progress, POE2_PART, 8, 8, 3) : isMessiah(*cur) ? messiah::plan(cur->dir + L"\\" + cur->paks, work, progress) : isFrost(*cur) ? frostbite::plan(cur->dir, work, progress) : isStingray(*cur) ? stingray::plan(cur->dir, work, progress) : isRed(*cur) ? redengine::plan(cur->dir + L"\\" + cur->paks, work, progress)
+        unreal::Plan p = isPoe2(*cur) ? poe2::plan(cur->dir, work, progress, POE2_PART, 8, 8, 3) : isMessiah(*cur) ? messiah::plan(cur->dir + L"\\" + cur->paks, work, progress) : isFrost(*cur) ? frostbite::plan(cur->dir, work, progress) : isStingray(*cur) ? stingray::plan(cur->dir, work, progress) : isHalo(*cur) ? halo::plan(cur->dir, work, progress) : isRed(*cur) ? redengine::plan(cur->dir + L"\\" + cur->paks, work, progress)
                        : isRe(*cur) ? reengine::plan(cur->dir, work, progress, exists(olderPath(*cur)))
                                      : unreal::plan(cur->dir + L"\\" + cur->paks, work, progress, keyed ? key : nullptr, rulesOf(*cur), exists(listOnlyPath(*cur)), cur->mode == 1, isFortnite(*cur) ? &ring : nullptr,
                                                     isFortnite(*cur) && WITH_DOWNLOADS ? localData() + L"\\FortniteGame\\Saved\\PersistentDownloadDir\\IoStore\\InstallCache" : wstring(),
@@ -3147,6 +3149,25 @@ static void unrealJob(const wstring& work) {
     if (task == COMPILE) { compileUnreal(work); return; }
     if (task == LEARN) { learn(work); return; }
     if (task == LEARNRAYS) { learnRays(work); return; }
+    if (task == CHECK && isHalo(*cur)) {  // its root signatures, tried against what the game left in the cache
+        if (!makeHost(work)) return;
+        update([&] { cur->st.phase = COMPARING; cur->st.step = 0; cur->st.total = 1; });
+        bool found = false, done = false;
+        unsigned hits = 0;
+        long long code = runHelper(hostPath(work), L"--find12 \"" + work + L"\\plan.bin\" " + wide(worker12::Spec().text()) + L" " + std::to_wstring(GetTickCount() & 0x7fffffff) + L" 1", work,
+                                   [&](const std::string& w, unsigned a, unsigned b) {
+            if (w == "VERDICT") { found = a > 0; hits = b; done = true; }
+            else if (w == "CHECK") update([&] { cur->st.step = a; cur->st.total = b; });
+        });
+        if (cancel) return;
+        if (!done) { fail(helperError(code)); return; }
+        loadResult(*cur);
+        update([&] {
+            if (cur->st.phase != DONE) { cur->st.phase = PLANNED; cur->st.elapsed = 0; }
+            cur->st.message = found ? L"Found the game's in the cache (" + std::to_wstring(hits) + L"). See check.txt; now compile" : L"Not found yet (" + std::to_wstring(hits) + L"). See check.txt";
+        });
+        return;
+    }
     if (task == CHECK && !gameList) { fail(L"This game has no list to check with: compile, play and use \"Check after playing\""); return; }
     if (task == CHECK) {
         update([&] { cur->st.phase = COMPARING; cur->st.step = 0; cur->st.total = 1; });
@@ -3676,7 +3697,7 @@ static std::vector<wstring> subfolders(const wstring& dir) {
 }
 
 // ---- games found by their engine
-struct UnrealFound { wstring dir, paks, host, exe, name; int major = 0, minor = 0; bool unity = false, red = false, messiah = false, tank = false, pubg = false, frost = false, stingray = false, re = false, keen = false, riot = false, nier = false, poe2 = false, nine = false, source = false, rage = false, unity9 = false, xna = false, sims = false, any = false; wstring engine, bin, newer; };
+struct UnrealFound { wstring dir, paks, host, exe, name; int major = 0, minor = 0; bool unity = false, red = false, messiah = false, tank = false, pubg = false, frost = false, stingray = false, halo = false, re = false, keen = false, riot = false, nier = false, poe2 = false, nine = false, source = false, rage = false, unity9 = false, xna = false, sims = false, any = false; wstring engine, bin, newer; };
 
 // Name and engine version, which Unreal writes in the exe as its product version.
 static void readExe(const wstring& exe, UnrealFound& f) {
@@ -3916,6 +3937,17 @@ static bool stingrayIn(const wstring& dir, UnrealFound& f) {
     f.stingray = true;
     return true;
 }
+static bool haloIn(const wstring& dir, UnrealFound& f) {
+    if (!exists(dir + L"\\game\\HaloInfinite.exe") || !exists(dir + L"\\deploy\\pc\\globals\\common-rtx-new.module")) return false;
+    f = UnrealFound();
+    f.dir = dir;
+    f.paks = L"deploy";
+    f.host = L"HaloInfinite.exe";
+    f.exe = L"game\\" + f.host;
+    f.name = L"Halo Infinite";
+    f.halo = true;
+    return true;
+}
 static bool nierIn(const wstring& dir, UnrealFound& f) {
     if (!exists(dir + L"\\NieRAutomata.exe") || !exists(dir + L"\\data\\data000.cpk")) return false;
     f = UnrealFound();
@@ -4085,8 +4117,9 @@ static bool simsIn(const wstring& dir, UnrealFound& f) {
 // Fortnite and DirectX 9 games, without the recorder. No other game of Unreal 6 has been seen.
 // Those told by the files of their engine, in the very folder of the game.
 static bool knownIn(const wstring& dir, UnrealFound& f) {
-    // Not yet here: Path of Exile 2 (paused), Battlefield V (waits for more Frostbite games) and NieR:Automata (Steam version unchecked).
-    if (riotIn(dir, f) || tankIn(dir, f) || pubgIn(dir, f) || stingrayIn(dir, f) || redIn(dir, f) || messiahIn(dir, f) || reIn(dir, f) || keenIn(dir, f)) return true;
+    // Not yet here: Path of Exile 2 (paused), Battlefield V (waits for more Frostbite games), NieR:Automata (Steam version unchecked),
+    // Helldivers 2 (taken out for now, in experimental 4) and Halo Infinite (not working yet).
+    if (riotIn(dir, f) || tankIn(dir, f) || pubgIn(dir, f) || redIn(dir, f) || messiahIn(dir, f) || reIn(dir, f) || keenIn(dir, f)) return true;
     if (unrealIn(dir, f)) return f.paks.compare(0, 13, L"FortniteGame\\") == 0 || f.major < 6;
     return unityIn(dir, f) || nineIn(dir, f) || sourceIn(dir, f) || rageIn(dir, f) || xnaIn(dir, f);
 }
@@ -4141,11 +4174,11 @@ static Game* unrealGame(const UnrealFound& f) {
     }
     g.paks = keep(f.paks);
     g.host = keep(f.host);
-    if (f.poe2 || f.red || f.messiah || f.re || f.keen || f.riot || f.nier || f.tank || f.pubg || f.frost || f.stingray || f.nine || f.source || f.rage || f.unity9 || f.xna || f.any) {
+    if (f.poe2 || f.red || f.messiah || f.re || f.keen || f.riot || f.nier || f.tank || f.pubg || f.frost || f.stingray || f.halo || f.nine || f.source || f.rage || f.unity9 || f.xna || f.any) {
         g.nine = f.nine || f.source || f.rage || f.unity9 || f.xna || f.any;
         g.bin = f.bin.empty() ? nullptr : keep(f.bin);
         g.newer = f.newer.empty() ? nullptr : keep(f.newer);
-        g.engine = f.any ? keep(f.engine) : f.xna ? L"XNA" : f.unity9 ? L"Unity 5" : f.rage ? L"RAGE" : f.source ? L"Source" : f.nine ? L"Unreal Engine 3" : f.keen ? L"Keen" : f.nier ? L"PlatinumGames" : f.tank ? L"Tank" : f.pubg ? L"TslGame" : f.frost ? L"Frostbite" : f.stingray ? L"Stingray" : f.riot ? L"Riot" : f.poe2 ? L"PoE2" : f.re ? L"RE" : f.messiah ? L"Messiah" : L"RED 4";
+        g.engine = f.any ? keep(f.engine) : f.xna ? L"XNA" : f.unity9 ? L"Unity 5" : f.rage ? L"RAGE" : f.source ? L"Source" : f.nine ? L"Unreal Engine 3" : f.keen ? L"Keen" : f.nier ? L"PlatinumGames" : f.tank ? L"Tank" : f.pubg ? L"TslGame" : f.frost ? L"Frostbite" : f.stingray ? L"Stingray" : f.halo ? L"Slipspace" : f.riot ? L"Riot" : f.poe2 ? L"PoE2" : f.re ? L"RE" : f.messiah ? L"Messiah" : L"RED 4";
         if (f.riot || f.nier || f.tank || f.pubg) g.api = 11;
         GAMES++;
         return &g;
@@ -4752,7 +4785,7 @@ static HBITMAP entryIcon(const LibEntry& e) {
 }
 
 static wstring engineLabel(const UnrealFound& f) {
-    return f.sims ? L"DirectX 11" : f.xna ? L"XNA (DirectX 9)" : f.poe2 ? L"DirectX 12" : f.tank || f.pubg || f.riot || f.nier ? L"DirectX 11" : f.messiah ? L"DirectX 11 and 12" : f.red ? L"REDengine" : f.frost ? L"Frostbite" : f.stingray ? L"Stingray" : f.re ? L"RE Engine" : f.keen ? L"Vulkan" : f.nine ? L"Unreal Engine 3 (DirectX 9)" : f.source ? L"Source (DirectX 9)"
+    return f.sims ? L"DirectX 11" : f.xna ? L"XNA (DirectX 9)" : f.poe2 ? L"DirectX 12" : f.tank || f.pubg || f.riot || f.nier ? L"DirectX 11" : f.messiah ? L"DirectX 11 and 12" : f.red ? L"REDengine" : f.frost ? L"Frostbite" : f.stingray ? L"Stingray" : f.halo ? L"Slipspace" : f.re ? L"RE Engine" : f.keen ? L"Vulkan" : f.nine ? L"Unreal Engine 3 (DirectX 9)" : f.source ? L"Source (DirectX 9)"
          : f.unity9 ? L"Unity (DirectX 9)" : f.rage ? L"RAGE (DirectX 9)" : f.unity ? L"Unity" : f.major == 4 || f.major == 5 ? L"Unreal Engine " + std::to_wstring(f.major) + L"." + std::to_wstring(f.minor)
          : L"Unreal Engine";
 }
@@ -5150,7 +5183,7 @@ static void gameMenu(HWND owner, Game& m, int row) {
         if (hasOlder(m)) AppendMenuW(menu, MF_STRING | off12 | (exists(olderPath(m)) ? MF_CHECKED : 0), 16, L"Compile everything, older versions too (much slower)");
         if ((!ownList(m) || isFrost(m)) && exists(results + L"\\rays.bin")) AppendMenuW(menu, MF_STRING | off12 | (exists(noRaysPath(m)) ? 0 : MF_CHECKED), 13, L"Compile ray tracing too");
         if (added(m) && isRecorder(recorderPath(m))) AppendMenuW(menu, MF_STRING | off, 5, L"Remove recorder");  // only to take away one put there by CacheSmith
-        if (!isPoe2(m) && !ownList(m) && !isRe(m) && !isKeen(m) && !isDx9(m)) AppendMenuW(menu, MF_STRING | off12, 7, L"Check cache match...");
+        if ((!isPoe2(m) && !ownList(m) && !isRe(m) && !isKeen(m) && !isDx9(m)) || isHalo(m)) AppendMenuW(menu, MF_STRING | off12, 7, L"Check cache match...");
         AppendMenuW(menu, MF_STRING | (exists(statePath(m)) ? off : MF_GRAYED), 8, L"Check after playing");
         if (!isPoe2(m) && !ownList(m) && !isKeen(m) && !isDx9(m)) AppendMenuW(menu, MF_STRING | (exists(statePath(m)) || isRe(m) ? off12 : MF_GRAYED), 9, L"Learn from the game's cache...");
         if (m.engine && !isPoe2(m) && !ownList(m) && !isKeen(m) && !isOwn11(m) && !isDx9(m) && unreal::raysKnown(rulesOf(m)) && !only11(m)) AppendMenuW(menu, MF_STRING | (exists(statePath(m)) ? off12 : MF_GRAYED), 15, L"Learn its ray tracing...");

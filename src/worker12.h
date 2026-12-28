@@ -19,6 +19,7 @@
 #include "messiah_plan.h"
 #include "frost_plan.h"
 #include "stingray_plan.h"
+#include "halo.h"
 #include "unity_plan.h"
 #include "unreal_plan.h"
 #include "worker.h"
@@ -42,7 +43,7 @@ struct Job {
     bool kuro = false;
     aes::Key key;
     // <game>\<project>\Content\Paks\x.pak -> <game>
-    fs::path game() const { return rules == poe2::RULES && !paks.empty() ? paks.back().parent_path() : (rules == reengine::RULES || rules == frostbite::OURS || rules == stingray::OURS) && paks.size() > 1 ? paks[1].parent_path() : paks.empty() ? fs::path() : paks[0].parent_path().parent_path().parent_path().parent_path(); }
+    fs::path game() const { return rules == poe2::RULES && !paks.empty() ? paks.back().parent_path() : (rules == reengine::RULES || rules == frostbite::OURS || rules == stingray::OURS || rules == halo::OURS) && paks.size() > 1 ? paks[1].parent_path() : paks.empty() ? fs::path() : paks[0].parent_path().parent_path().parent_path().parent_path(); }
     bool open(const wchar_t* path) {
         std::vector<uint8_t> d;
         if (!worker::readFile(path, d)) return false;
@@ -806,7 +807,7 @@ struct Gpu {
     }
 
     // For `find`: the same device with other settings.
-    void share(Gpu& g) { g.dev->AddRef(); *dev.out() = g.dev; serialize = g.serialize; tier = g.tier; nvapi = g.nvapi; rules = g.rules; kuro = g.kuro; mesh = g.mesh; }
+    void share(Gpu& g) { g.dev->AddRef(); *dev.out() = g.dev; serialize = g.serialize; tier = g.tier; nvapi = g.nvapi; rules = g.rules; kuro = g.kuro; mesh = g.mesh; notes = g.notes; haloLine = g.haloLine; }
     uint32_t where() const { return spec.extra & 0x10000 ? 1001 : nvapi.space; }  // NVIDIA's extensions, when all pipelines have them
     bool kuro = false;  // its 4.26 has mesh shaders, so it denies them in every root signature (0x300)
     void follow(unsigned r, bool k = false) { rules = r; kuro = k; nvapi.space = nvidiaTable(r) ? 1001 : 0; }
@@ -968,6 +969,76 @@ struct Gpu {
         r.bytes.clear();
         for (const char* p = frostbite::ROOTS[which]; *p; p += 2) { const char two[3] = {p[0], p[1], 0}; r.bytes += (char)strtoul(two, nullptr, 16); }
         dev->CreateRootSignature(0, r.bytes.data(), r.bytes.size(), __uuidof(ID3D12RootSignature), (void**)&r.made);
+        return r;
+    }
+    // Halo Infinite: one written as text (see halo.h). `haloLine` empty: the first of halo_roots.txt, or of the built-in ones.
+    std::string haloLine;
+    const Root& haloRoot() {
+        std::lock_guard<std::mutex> guard(m);
+        if (haloLine.empty()) haloLine = halo::tries(notes)[0];
+        Root& r = roots[{(uint32_t)halo::OURS, (uint32_t)std::hash<std::string>()(haloLine), (uint32_t)(bias * 1e6f)}];
+        if (r.made || !r.bytes.empty()) return r;
+        const halo::Shape h = halo::parse(haloLine);
+        r.bytes = "x";  // tried, even if it fails
+        if (!h.ok) return r;
+        std::vector<D3D12_ROOT_PARAMETER1> p1;
+        std::vector<D3D12_ROOT_PARAMETER> p0;
+        std::vector<std::vector<D3D12_DESCRIPTOR_RANGE1>> r1(h.params.size());
+        std::vector<std::vector<D3D12_DESCRIPTOR_RANGE>> r0(h.params.size());
+        for (size_t i = 0; i < h.params.size(); i++) {
+            const halo::Param& q = h.params[i];
+            D3D12_ROOT_PARAMETER1 a = {};
+            D3D12_ROOT_PARAMETER b = {};
+            a.ShaderVisibility = b.ShaderVisibility = (D3D12_SHADER_VISIBILITY)q.vis;
+            if (q.kind == 0) {
+                for (auto& g : q.ranges) {
+                    r1[i].push_back({(D3D12_DESCRIPTOR_RANGE_TYPE)g.type, g.count == 0xffffffffu ? UINT_MAX : g.count, g.first, g.space, (D3D12_DESCRIPTOR_RANGE_FLAGS)g.flags, g.offset});
+                    r0[i].push_back({(D3D12_DESCRIPTOR_RANGE_TYPE)g.type, g.count == 0xffffffffu ? UINT_MAX : g.count, g.first, g.space, g.offset});
+                }
+                a.ParameterType = b.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                a.DescriptorTable = {(UINT)r1[i].size(), r1[i].data()};
+                b.DescriptorTable = {(UINT)r0[i].size(), r0[i].data()};
+            } else if (q.kind == 1) {
+                a.ParameterType = b.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                a.Constants = b.Constants = {q.reg, q.space, q.count};
+            } else {
+                a.ParameterType = b.ParameterType = q.kind == 2 ? D3D12_ROOT_PARAMETER_TYPE_CBV : q.kind == 3 ? D3D12_ROOT_PARAMETER_TYPE_SRV : D3D12_ROOT_PARAMETER_TYPE_UAV;
+                a.Descriptor = {q.reg, q.space, (D3D12_ROOT_DESCRIPTOR_FLAGS)q.flags};
+                b.Descriptor = {q.reg, q.space};
+            }
+            p1.push_back(a);
+            p0.push_back(b);
+        }
+        std::vector<D3D12_STATIC_SAMPLER_DESC> fixed;
+        for (auto& f : h.fixed) {
+            D3D12_STATIC_SAMPLER_DESC x = {};
+            x.Filter = (D3D12_FILTER)f.filter;
+            x.AddressU = (D3D12_TEXTURE_ADDRESS_MODE)f.u; x.AddressV = (D3D12_TEXTURE_ADDRESS_MODE)f.v; x.AddressW = (D3D12_TEXTURE_ADDRESS_MODE)f.w;
+            x.MipLODBias = f.bias; x.MaxAnisotropy = f.aniso; x.ComparisonFunc = (D3D12_COMPARISON_FUNC)f.cmp; x.BorderColor = (D3D12_STATIC_BORDER_COLOR)f.border;
+            x.MinLOD = f.minlod; x.MaxLOD = f.maxlod; x.ShaderRegister = f.reg; x.RegisterSpace = f.space; x.ShaderVisibility = (D3D12_SHADER_VISIBILITY)f.vis;
+            fixed.push_back(x);
+        }
+        if (bias != 0) {  // a sampler nobody has: a root signature no game uses, to time the shaders cold
+            D3D12_STATIC_SAMPLER_DESC x = {};
+            x.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+            x.AddressU = x.AddressV = x.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            x.MipLODBias = bias; x.MaxAnisotropy = 1; x.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER; x.MaxLOD = 3.402823466e+38f;
+            x.ShaderRegister = 2000; x.RegisterSpace = 77;
+            fixed.push_back(x);
+        }
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC d = {};
+        if (h.version == 10) {
+            d.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
+            d.Desc_1_0 = {(UINT)p0.size(), p0.data(), (UINT)fixed.size(), fixed.data(), (D3D12_ROOT_SIGNATURE_FLAGS)h.flags};
+        } else {
+            d.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+            d.Desc_1_1 = {(UINT)p1.size(), p1.data(), (UINT)fixed.size(), fixed.data(), (D3D12_ROOT_SIGNATURE_FLAGS)h.flags};
+        }
+        Com<ID3DBlob> blob, error;
+        if (SUCCEEDED(serialize(&d, blob.out(), error.out()))) {
+            r.bytes.assign((const char*)blob->GetBufferPointer(), blob->GetBufferSize());
+            dev->CreateRootSignature(0, r.bytes.data(), r.bytes.size(), __uuidof(ID3D12RootSignature), (void**)&r.made);
+        }
         return r;
     }
     const Root& stingrayRoot(bool compute) {
@@ -1171,6 +1242,7 @@ struct Gpu {
         if (rules == unityplan::RULES) return unityRoot(shaders, t, compute);
         if (rules == messiah::RULES) return messiahRoot();
         if (rules == frostbite::OURS) return frostRoot(shaders, t, compute);
+        if (rules == halo::OURS) return haloRoot();
         if (rules == stingray::OURS) return stingrayRoot(compute);
         if (rules == poe2::RULES) return poeRoot(t, compute);
         if (compute) c[5] = round(shaders[t.s[0]], true);
@@ -1224,7 +1296,7 @@ struct Maker {
             if (ec) p->length = 0;
         }
         b = s.lock ? p->readLocked(s.at, s.size, s.lock % 16) : p->read(s.at, s.size);
-        if (job.rules == redengine::RULES || job.rules == reengine::RULES || job.rules == unityplan::RULES || job.rules == frostbite::OURS || job.rules == stingray::OURS) {  // the shader as it is
+        if (job.rules == redengine::RULES || job.rules == reengine::RULES || job.rules == unityplan::RULES || job.rules == frostbite::OURS || job.rules == stingray::OURS || job.rules == halo::OURS) {  // the shader as it is
             if (b.size() < 32) return false;
             d = Body();
             d.code = b.data();
@@ -1284,7 +1356,7 @@ struct Maker {
         bool apart = false;  // the extensions are in the space of their own
         for (uint32_t s : t.s) if (s != NOTHING && job.shaders[s].nv) { nv = job.shaders[s].nv; apart = job.shaders[s].flags & 32; }
         if (apart && gpu.spec.extra & 0x20000) nv = 0;  // the whole device was told already
-        const bool newer = gpu.rules && gpu.rules != unityplan::RULES && gpu.rules != messiah::RULES && gpu.rules != frostbite::OURS && gpu.rules != stingray::OURS && gpu.rules != poe2::RULES && (gpu.rules != reengine::RULES || (!compute && t.s[SV] == NOTHING));  // mesh shaders in the places of hull and domain
+        const bool newer = gpu.rules && gpu.rules != unityplan::RULES && gpu.rules != messiah::RULES && gpu.rules != frostbite::OURS && gpu.rules != stingray::OURS && gpu.rules != halo::OURS && gpu.rules != poe2::RULES && (gpu.rules != reengine::RULES || (!compute && t.s[SV] == NOTHING));  // mesh shaders in the places of hull and domain
         const bool meshes = newer && !compute && d[SH].code;
         struct Local {  // the extensions, only while this pipeline is created
             Gpu& g; bool on = false;
@@ -1739,9 +1811,11 @@ inline int why(const wchar_t* path, const Spec& spec, bool explain) {
 // combination, the ones closest to Unreal first. Three fast ones are confirmed with all the others. `spec` says how
 // this process works; only the root signature is searched here. Adds to check.txt. Says "VERDICT percent graphics"
 // and leaves spec.txt if there is a match, or says "VERDICT 0 0".
+inline int haloFind(Job& job, const wchar_t* path, const Spec& process, unsigned seed);
 inline int find(const wchar_t* path, const Spec& process, unsigned seed, bool first) {
     Job job;
     if (!job.open(path)) return 2;
+    if (job.rules == halo::OURS) return haloFind(job, path, process, seed);
     Gpu gpu;
     gpu.spec = process;
     gpu.follow(job.rules, job.kuro);
@@ -2190,6 +2264,111 @@ inline int compare(const wchar_t* path, const wchar_t* recording, const Spec& sp
                                               byPlace[0], byPlace[1], byPlace[2], byPlace[3], byPlace[4], byPlace[5], byPlace[6], byPlace[7]);
     fclose(f);
     worker::say("COMPARED %u %u\n", total, missing + (job.rules == reengine::RULES ? foreign : 0));  // there a shader that is not found may be one that was not read
+    return 0;
+}
+
+// Halo Infinite: each root signature of halo_roots.txt and of halo::TRIES, against what the game left in the cache. For each one,
+// shaders it takes are timed first with a root signature nobody has (cold) and then with it: much faster means the game compiled
+// that pair before. A root signature tried in an earlier check is in the cache because of us, so its hits do not count (halo_used.txt).
+inline int haloFind(Job& job, const wchar_t* path, const Spec& process, unsigned seed) {
+    Gpu gpu;
+    gpu.spec = process;
+    gpu.follow(job.rules, job.kuro);
+    gpu.game = job.game();
+    gpu.notes = folderOf(path);
+    if (int e = gpu.open()) return e;
+    const std::wstring folder = folderOf(path);
+    FILE* f = _wfopen((folder + L"check.txt").c_str(), L"wb");
+    if (!f) return 6;
+    SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+    const int threads = std::max(1, std::min((int)std::thread::hardware_concurrency() - 2, MAX_THREADS));
+    std::vector<std::string> lines;
+    for (auto& l : halo::tries(folder)) if (std::find(lines.begin(), lines.end(), l) == lines.end()) lines.push_back(l);
+    for (auto t : halo::TRIES) if (std::find(lines.begin(), lines.end(), std::string(t)) == lines.end()) lines.push_back(t);
+    std::set<std::string> tried;
+    if (FILE* t = _wfopen((folder + L"halo_used.txt").c_str(), L"rb")) {
+        char l[64];
+        while (fgets(l, sizeof l, t)) { std::string x(l); while (!x.empty() && (x.back() == '\n' || x.back() == '\r')) x.pop_back(); tried.insert(x); }
+        fclose(t);
+    }
+    FILE* keep = _wfopen((folder + L"halo_used.txt").c_str(), L"ab");
+    std::mt19937 rng(seed);
+    std::vector<uint32_t> computes, pairs;
+    for (uint32_t i = 0; i < (uint32_t)job.items.size(); i++) {  // all ours: no list from the game
+        const PlanItem& t = job.items[i];
+        if (job.shaders[t.s[front(t)]].stage == SC) computes.push_back(i);
+        else if (t.s[SV] != NOTHING && t.s[SP] != NOTHING && t.s[SH] == NOTHING && t.s[SG] == NOTHING) pairs.push_back(i);
+    }
+    std::shuffle(computes.begin(), computes.end(), rng);
+    std::shuffle(pairs.begin(), pairs.end(), rng);
+    fprintf(f, "Halo Infinite: %zu root signatures to try, %zu compute pipelines and %zu pairs in the plan\n", lines.size(), computes.size(), pairs.size());
+    auto measure = [&](const std::string& line, float bias, const std::vector<uint32_t>& list) {
+        std::vector<double> ms(list.size(), -1);
+        std::atomic<size_t> next{0};
+        std::vector<std::thread> t;
+        for (int k = 0; k < threads; k++) t.emplace_back([&] {
+            Gpu g;
+            g.share(gpu);
+            g.notes = folder;
+            g.haloLine = line;
+            g.bias = bias;
+            Maker m(job, g);
+            for (size_t i; (i = next++) < list.size();) if (SUCCEEDED(m.make(job.items[list[i]]))) ms[i] = m.ms;
+            g.forget();
+        });
+        for (auto& x : t) x.join();
+        return ms;
+    };
+    int best = -1, bestHits = 0;
+    for (size_t li = 0; li < lines.size(); li++) {
+        worker::say("CHECK %u %u\n", (unsigned)li, (unsigned)lines.size());
+        const halo::Shape shape = halo::parse(lines[li]);
+        if (!shape.ok) { fprintf(f, "\n%zu: not understood\n  %s\n", li, lines[li].c_str()); continue; }
+        std::string bytes;
+        {
+            Gpu g;
+            g.share(gpu);
+            g.haloLine = lines[li];
+            bytes = g.haloRoot().bytes;
+            const bool made = g.haloRoot().made != nullptr;
+            g.forget();
+            if (!made) { fprintf(f, "\n%zu: refused by DirectX\n  %s\n", li, lines[li].c_str()); continue; }
+        }
+        char id[32];
+        snprintf(id, sizeof id, "%016llx", (unsigned long long)std::hash<std::string>()(bytes));
+        const bool before = tried.count(id) > 0;
+        unsigned hits[2] = {}, taken[2] = {}, asked[2] = {};
+        for (int kind = 0; kind < 2; kind++) {
+            const std::vector<uint32_t>& all = kind ? pairs : computes;
+            std::vector<uint32_t> some(all.begin(), all.begin() + std::min<size_t>(all.size(), 300));
+            const float bias = 0.01f + (rng() % 1000000) * 1e-6f;
+            std::vector<double> cold = measure(lines[li], bias, some);
+            std::vector<uint32_t> probe;
+            std::vector<double> slow;
+            for (size_t i = 0; i < some.size() && probe.size() < 40; i++) if (cold[i] >= 3) { probe.push_back(some[i]); slow.push_back(cold[i]); }
+            asked[kind] = (unsigned)some.size();
+            taken[kind] = (unsigned)std::count_if(cold.begin(), cold.end(), [](double x) { return x >= 0; });
+            if (!probe.empty() && !before && keep && !tried.count(id)) { fprintf(keep, "%s\n", id); fflush(keep); tried.insert(id); }  // from here, in the cache because of us
+            std::vector<double> warm = measure(lines[li], 0, probe);
+            for (size_t i = 0; i < probe.size(); i++) if (warm[i] >= 0 && warm[i] < slow[i] * 0.2) hits[kind]++;
+            if (kind == 0) fprintf(f, "\n%zu: compute: %u of %u accepted, %u of %zu found", li, taken[0], asked[0], hits[0], probe.size());
+            else fprintf(f, "; pairs: %u of %u accepted, %u of %zu found%s\n  %s\n", taken[1], asked[1], hits[1], probe.size(), before ? " (TRIED BEFORE: found ones may be ours)" : "", lines[li].c_str());
+            fflush(f);
+        }
+        if (!before && hits[0] + hits[1] > (unsigned)bestHits) { bestHits = hits[0] + hits[1]; best = (int)li; }
+    }
+    if (keep) fclose(keep);
+    fprintf(f, "\nBest: %s\n", best < 0 ? "none" : lines[best].c_str());
+    worker::closeSafely(f);
+    if (best >= 0 && bestHits >= 4) {
+        if (FILE* s = _wfopen((folder + L"halo_roots.txt").c_str(), L"wb")) {
+            fprintf(s, "%s\n", lines[best].c_str());
+            for (size_t i = 0; i < lines.size(); i++) if ((int)i != best) fprintf(s, "%s\n", lines[i].c_str());
+            fclose(s);
+        }
+        if (FILE* s = _wfopen((folder + L"spec.txt").c_str(), L"wb")) { fputs(process.text().c_str(), s); fclose(s); }
+        worker::say("VERDICT %u %u\n", 100u, (unsigned)bestHits);
+    } else worker::say("VERDICT %u %u\n", 0u, (unsigned)bestHits);
     return 0;
 }
 }  // namespace worker12

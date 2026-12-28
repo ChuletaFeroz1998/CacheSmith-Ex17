@@ -125,6 +125,9 @@ inline std::string patch(const uint8_t* p, uint32_t size) {
     return out;
 }
 
+inline unreal::Plan finish(const fs::path& work, const fs::path& pack, const fs::path& exe, unsigned ours, const std::string& intro, std::vector<PlanShader>& shaders,
+                           std::vector<Links>& takes, std::vector<Links>& gives, std::vector<std::string>& patches, std::vector<uint32_t> (&of)[6],
+                           const std::set<std::array<uint8_t, 16>>& seen);
 inline unreal::Plan plan(const fs::path& game, const fs::path& work, const unreal::Progress& progress) {
     unreal::Plan result;
     const fs::path data = game / "data";
@@ -232,6 +235,17 @@ inline unreal::Plan plan(const fs::path& game, const fs::path& work, const unrea
     if (!out) { result.error = "Could not write the shaders: is the disk full?"; return result; }
     if (shaders.empty()) { result.error = "No shaders in its files"; return result; }
 
+    char intro[512];
+    snprintf(intro, sizeof intro, "Helldivers 2, DirectX 12\n%zu files with graphics data, %.1f GB (%u not read, %u bundles closed:%s; %llu not understood)\n%u shaders: %zu different, %.0f MB; %u of another kind\n\nstage      shaders   left out of the plan\n",
+             files.size(), total / 1073741824.0, unread, closed, closed ? shut.c_str() : " none", (unsigned long long)odd, copies, shaders.size(), at / 1048576.0, strange);
+    return finish(work, pack, game / "bin" / "helldivers2.exe", OURS, intro, shaders, takes, gives, patches, of, seen);
+}
+
+// Each shader in a pipeline that DirectX accepts, and the plan written. Also for Halo Infinite.
+inline unreal::Plan finish(const fs::path& work, const fs::path& pack, const fs::path& exe, unsigned ours, const std::string& intro, std::vector<PlanShader>& shaders,
+                           std::vector<Links>& takes, std::vector<Links>& gives, std::vector<std::string>& patches, std::vector<uint32_t> (&of)[6],
+                           const std::set<std::array<uint8_t, 16>>& seen) {
+    unreal::Plan result;
     // 2. Each one in a pipeline that DirectX accepts: with another that gives, or takes, what it does
     std::map<std::string, uint32_t> ids;
     std::vector<const Links*> kinds;
@@ -355,8 +369,7 @@ inline unreal::Plan plan(const fs::path& game, const fs::path& work, const unrea
 
     if (FILE* r = _wfopen((work / "plan.txt").c_str(), L"wb")) {
         static const char* names[6] = {"vertex", "hull", "domain", "pixel", "geometry", "compute"};
-        fprintf(r, "Helldivers 2, DirectX 12\n%zu files with graphics data, %.1f GB (%u not read, %u bundles closed:%s; %llu not understood)\n%u shaders: %zu different, %.0f MB; %u of another kind\n\nstage      shaders   left out of the plan\n",
-                files.size(), total / 1073741824.0, unread, closed, closed ? shut.c_str() : " none", (unsigned long long)odd, copies, shaders.size(), at / 1048576.0, strange);
+        fputs(intro.c_str(), r);
         for (int s = 0; s < 6; s++) if (!of[s].empty()) fprintf(r, "%-9s %8zu %8zu\n", names[s], of[s].size(), (size_t)std::count_if(of[s].begin(), of[s].end(), [&](uint32_t i) { return !used[i]; }));
         fprintf(r, "\nPlan: %zu pipelines\n  compute %zu\n  vertex+pixel %u\n  geometry %u\n  tessellation %u\n  vertex only %u\nVertex shaders without position that no hull shader takes: %u; domain shaders that no hull shader fits: %u, and with one that is not exact: %u\n", items.size(), of[SC].size(), pairs, geo, tess, alone, apart, noHull, loose);
         fclose(r);
@@ -371,8 +384,8 @@ inline unreal::Plan plan(const fs::path& game, const fs::path& work, const unrea
     fs::remove(work / "rays.bin", ec);
     FILE* bin = _wfopen((work / "plan.bin").c_str(), L"wb");
     if (!bin) { result.error = "Cannot write to the work folder"; return result; }
-    const fs::path both[2] = {pack, game / "bin" / "helldivers2.exe"};
-    PlanHeader head = {unreal::PLAN_MAGIC, 2, (uint32_t)shaders.size(), 0, (uint32_t)items.size(), 0, OURS, {}};
+    const fs::path both[2] = {pack, exe};
+    PlanHeader head = {unreal::PLAN_MAGIC, 2, (uint32_t)shaders.size(), 0, (uint32_t)items.size(), 0, ours, {}};
     bool ok = fwrite(&head, sizeof head, 1, bin) == 1;
     for (auto& y : both) {
         auto s = y.u8string();
